@@ -476,6 +476,7 @@ def _find_cookies() -> str:
 COOKIES_FILE = _find_cookies()
 _YT_SEM = None
 _LAST_TRIED = ""
+_LAST_SOURCE = ""
 
 
 def _is_yt(url: str) -> bool:
@@ -619,21 +620,71 @@ _YT_CLIENTS = (
 )
 
 
+def _cookie_list_files() -> list:
+    """Все файлы с «cookie» в имени в корне проекта — как бы их ни назвали."""
+    import glob
+
+    return sorted(p for p in glob.glob(os.path.join(BASE_DIR, "*.txt"))
+                  if "cookie" in os.path.basename(p).lower())
+
+
+def _mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _cookie_sources() -> list:
+    """Файлы с куки в порядке попыток: сначала со входом (свежие сверху), потом вшитые,
+    потом файлы без входа — на самый последний случай.
+
+    Возвращает пары (метка, путь). Куки входа важнее всего: только они дают
+    YouTube понять, что запрос идёт от живого аккаунта.
+    """
+    files = _cookie_list_files()
+    login = sorted((p for p in files if _has_login_in(p)), key=_mtime, reverse=True)
+
+    out, seen = [], set()
+    # Сначала то, что человек залил сам: свежий экспорт со входом.
+    for path in login[:3]:
+        out.append(("куки", path))
+        seen.add(os.path.abspath(path))
+
+    # Потом вшитые в репозиторий — если своих со входом нет или они не сработали.
+    embedded = _write_embedded_cookies()
+    if embedded and os.path.abspath(embedded) not in seen and os.path.exists(embedded):
+        out.append(("вшитые", embedded))
+        seen.add(os.path.abspath(embedded))
+
+    # В самом конце — файлы без входа: шанс маленький, но пусть тоже попробует.
+    rest = sorted((p for p in _cookie_list_files()
+                   if os.path.abspath(p) not in seen), key=_mtime, reverse=True)
+    for path in rest[:2]:
+        out.append(("куки-без-входа", path))
+        seen.add(os.path.abspath(path))
+    return out
+
+
 def _resolve_sync(target: str) -> dict:
-    """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
+    """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий.
+
+    Порядок попыток: сначала куки (все найденные файлы, начиная со свежих со
+    входом), потом вшитые куки, потом анонимно, и в конце принудительный IPv4.
+    На ответ «ты робот» остальные наборы клиентов не гоняем — YouTube ответит
+    так же, поэтому сразу идём к следующему источнику: перебор быстрый.
+    """
     import yt_dlp
 
-    global COOKIES_FILE
-    COOKIES_FILE = _find_cookies()
+    global COOKIES_FILE, _LAST_TRIED, _LAST_SOURCE
+    sources = _cookie_sources()
+    COOKIES_FILE = sources[0][1] if sources else os.path.join(BASE_DIR, "cookies.txt")
 
-    # Файл без куки входа (экспорт из незалогиненного окна) только вредит:
-    # YouTube считает такой запрос анонимным и требует «подтверди, что не бот».
-    has_cookies = os.path.exists(COOKIES_FILE) and _cookies_have_login()
     base = {
         "format": "bestaudio/best",
         "noplaylist": True, "quiet": True, "no_warnings": True,
-        "skip_download": True, "socket_timeout": 15, "cachedir": False,
-        "retries": 3,
+        "skip_download": True, "socket_timeout": 12, "cachedir": False,
+        "retries": 2,
     }
     # Если IP хостинга в бане у YouTube — можно гонять через прокси: YT_PROXY в .env
     _proxy = (os.getenv("YT_PROXY") or "").strip()
@@ -642,78 +693,93 @@ def _resolve_sync(target: str) -> dict:
 
     last_err = None
     tried = []
-    # Сначала с куки (они дают полный список форматов), потом без: если куки
-    # отозваны, анонимный запрос иногда проходит.
-    for use_cookies in ((True, False) if has_cookies else (False,)):
+    last_source = ""
+
+    def attempt(extra: dict, tag: str):
+        """Одна попытка. Возвращает (трек или None, была_ли_бот_проверка)."""
+        nonlocal last_err, last_source
+        opts = dict(base)
+        opts.update(extra)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+        except Exception as e:
+            last_err = e
+            low = str(e).lower()
+            bot = "not a bot" in low or "sign in" in low
+            kind = "бот-проверка" if bot else \
+                   "нет форматов" if "format is not available" in low else "ошибка"
+            tried.append(tag + "/" + kind)
+            return None, bot
+
+        if (info or {}).get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                last_err = RuntimeError("Плейлист пустой")
+                tried.append(tag + "/пусто")
+                return None, False
+            info = entries[0]
+
+        stream = _pick_stream(info or {})
+        if not stream:
+            last_err = RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
+            tried.append(tag + "/нет потока")
+            return None, False
+
+        last_source = tag
+        return {
+            "title": (info.get("title") or target)[:120],
+            "stream_url": stream,
+            "webpage_url": info.get("webpage_url") or target,
+            "duration": info.get("duration"),
+            "thumbnail": info.get("thumbnail"),
+            "ts": time.time(),
+        }, False
+
+    def finish(track: dict) -> dict:
+        global _LAST_TRIED, _LAST_SOURCE
+        _LAST_TRIED = " · ".join(tried[-10:]) or "—"
+        _LAST_SOURCE = last_source
+        return track
+
+    # 1) Куки: перебираем найденные файлы, начиная со свежих со входом.
+    for label, path in sources:
         for clients in _YT_CLIENTS:
-            opts = dict(base)
-            if use_cookies:
-                opts["cookiefile"] = COOKIES_FILE
+            extra = {"cookiefile": path}
             if clients:
-                opts["extractor_args"] = {"youtube": {"player_client": clients}}
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(target, download=False)
-            except Exception as e:
-                last_err = e
-                low = str(e).lower()
-                tag = "бот-проверка" if ("not a bot" in low or "sign in" in low) else \
-                      "нет форматов" if "format is not available" in low else "ошибка"
-                tried.append(("куки" if use_cookies else "без куки") + "/" + tag)
-                continue
+                extra["extractor_args"] = {"youtube": {"player_client": clients}}
+            result, bot = attempt(extra, label + "/" + (clients[0] if clients else "авто"))
+            if result:
+                return finish(result)
+            if bot:
+                break  # остальные клиенты дадут тот же отказ — не тратим время
 
-            if (info or {}).get("_type") == "playlist":
-                entries = [e for e in (info.get("entries") or []) if e]
-                if not entries:
-                    last_err = RuntimeError("Плейлист пустой")
-                    continue
-                info = entries[0]
+    # 2) Без куки — если ни один файл не помог.
+    for clients in _YT_CLIENTS:
+        extra = {}
+        if clients:
+            extra["extractor_args"] = {"youtube": {"player_client": clients}}
+        result, bot = attempt(extra, "без куки/" + (clients[0] if clients else "авто"))
+        if result:
+            return finish(result)
+        if bot:
+            break
 
-            stream = _pick_stream(info or {})
-            if not stream:
-                last_err = RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
-                continue
-
-            return {
-                "title": (info.get("title") or target)[:120],
-                "stream_url": stream,
-                "webpage_url": info.get("webpage_url") or target,
-                "duration": info.get("duration"),
-                "thumbnail": info.get("thumbnail"),
-                "ts": time.time(),
-            }
-
-    # Отдельная попытка по IPv4: часть хостингов отдаёт запросы по IPv6, а YouTube
-    # такие адреса массово метит как «бот» — принудительный IPv4 часто помогает.
+    # 3) Принудительный IPv4: часть хостингов ходит по IPv6, а YouTube такие
+    #    адреса массово метит как «бот» — IPv4 иногда проходит.
     if last_err is not None and ("not a bot" in str(last_err).lower()
                                  or "sign in" in str(last_err).lower()):
-        for use_cookies in ((True, False) if has_cookies else (False,)):
-            opts = dict(base, source_address="0.0.0.0")
-            if use_cookies:
-                opts["cookiefile"] = COOKIES_FILE
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(target, download=False)
-                if (info or {}).get("_type") == "playlist":
-                    entries = [e for e in (info.get("entries") or []) if e]
-                    info = entries[0] if entries else info
-                stream = _pick_stream(info or {})
-                if stream:
-                    tried.append("ipv4/ok")
-                    return {
-                        "title": (info.get("title") or target)[:120],
-                        "stream_url": stream,
-                        "webpage_url": info.get("webpage_url") or target,
-                        "duration": info.get("duration"),
-                        "thumbnail": info.get("thumbnail"),
-                        "ts": time.time(),
-                    }
-            except Exception as e:
-                last_err = e
-                tried.append(("куки" if use_cookies else "без куки") + "/ipv4-ошибка")
+        variants = [("с куки", {"cookiefile": COOKIES_FILE})] if os.path.exists(COOKIES_FILE) \
+            else []
+        variants.append(("без куки", {}))
+        for label, extra in variants:
+            extra = dict(extra, source_address="0.0.0.0")
+            result, _bot = attempt(extra, label + "/ipv4")
+            if result:
+                return finish(result)
 
-    global _LAST_TRIED
     _LAST_TRIED = " · ".join(tried[-10:]) or "—"
+    _LAST_SOURCE = ""
     raise last_err or RuntimeError("не удалось разобрать трек")
 
 
@@ -744,6 +810,7 @@ async def _resolve_youtube(target: str) -> dict:
             _trim()
     rss = _rss_mb()
     _log(f"YouTube: «{track['title']}» за {time.time() - t0:.1f} с"
+         + (f" ({_LAST_SOURCE})" if _LAST_SOURCE else "")
          + (f", память {rss} МБ" if rss > 0 else ""))
     return track
 
