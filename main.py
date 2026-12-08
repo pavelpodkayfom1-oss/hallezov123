@@ -282,45 +282,45 @@ async def _watchdog():
 
 
 def _ensure_ytdlp():
-    """YouTube ломает yt-dlp почти каждый месяц. Если пакет старше ~14 дней —
-    обновляем его ДО первого импорта yt_dlp (он грузится лениво, внутри когов),
-    иначе треки перестают находиться с «Requested format is not available»."""
+    """YouTube ломает yt-dlp почти каждый месяц, а вместе с ним обновляется пакет
+    yt-dlp-ejs (решатель JS-задач для PO-токена). Если yt-dlp свежий, а ejs старый —
+    YouTube отдаёт пустой список форматов: «Requested format is not available».
+    Поэтому обновляем ОБА пакета на каждом старте, до первого импорта yt_dlp."""
     try:
-        import datetime
         import subprocess
         import importlib.metadata
 
-        def _ver() -> str:
+        def _ver(name: str) -> str:
             try:
-                return importlib.metadata.version("yt-dlp")
+                return importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:
                 return ""
 
-        ver = _ver()
-        age = None
-        parts = ver.split(".")
-        if len(parts) >= 3:
-            try:
-                built = datetime.date(int(parts[0]), int(parts[1]), int(parts[2]))
-                age = (datetime.date.today() - built).days
-            except ValueError:
-                age = None
+        before_ydlp = _ver("yt-dlp")
+        before_ejs = _ver("yt-dlp-ejs")
+        print(f"🎬 yt-dlp {before_ydlp or '—'}, yt-dlp-ejs {before_ejs or '—'} — проверяю обновления…",
+              flush=True)
 
-        if age is not None and age < 14:
-            print(f"🎬 yt-dlp {ver} — свежий, обновление не нужно", flush=True)
-            return
-        print(f"🔄 yt-dlp {ver or 'не установлен'} устарел ({age} дн.) — обновляю…", flush=True)
         proc = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check", "yt-dlp"],
+            [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check",
+             "-q", "yt-dlp", "yt-dlp-ejs"],
             check=False, timeout=300,
         )
-        new_ver = _ver()
-        if proc.returncode == 0 and new_ver != ver:
-            print(f"✅ yt-dlp обновлён: {ver or '—'} → {new_ver}", flush=True)
-        elif proc.returncode == 0:
-            print(f"✅ yt-dlp уже последний ({new_ver})", flush=True)
+        after_ydlp = _ver("yt-dlp")
+        after_ejs = _ver("yt-dlp-ejs")
+
+        if proc.returncode != 0:
+            print(f"⚠️ pip вернул код {proc.returncode} — остаёмся на "
+                  f"yt-dlp {after_ydlp or '—'}, ejs {after_ejs or '—'}", flush=True)
+        elif (after_ydlp, after_ejs) != (before_ydlp, before_ejs):
+            print(f"✅ Обновлено: yt-dlp {before_ydlp or '—'} → {after_ydlp}, "
+                  f"ejs {before_ejs or '—'} → {after_ejs}", flush=True)
         else:
-            print(f"⚠️ pip вернул код {proc.returncode} — yt-dlp остался {new_ver or 'не установлен'}", flush=True)
+            print(f"✅ yt-dlp {after_ydlp}, ejs {after_ejs} — уже последние", flush=True)
+
+        if not after_ejs:
+            print("⚠️ yt-dlp-ejs не установился — YouTube может отдавать пустой список "
+                  "форматов. Поставь вручную: pip install yt-dlp-ejs", flush=True)
     except Exception as e:
         print(f"⚠️ Обновление yt-dlp пропущено: {e}", flush=True)
 
