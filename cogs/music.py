@@ -410,41 +410,73 @@ def _yt_problem(raw: str) -> str:
                 "трогает трек.")
     if "video unavailable" in low or "private video" in low:
         return "Видео недоступно: приватное, удалённое или только по ссылке."
+    if "requested format is not available" in low or "no suitable formats" in low:
+        return ("YouTube не отдал аудиодорожку — форматы не совпали. Обычно лечится "
+                "обновлением `yt-dlp` (`pip install -U yt-dlp`) и перезапуском бота, "
+                "либо возьми трек из библиотеки семьи.")
     if "timed out" in low or "http error 5" in low or "too many requests" in low:
         return "YouTube не ответил вовремя — попробуй через минуту или возьми трек из библиотеки."
     return f"YouTube не отдал трек: {raw[:160]}"
+
+
+# Наборы клиентов YouTube: у каждого свои форматы, и YouTube то отдаёт аудио
+# одному клиенту, то другому. Старый жёсткий «android, web» часто возвращал пустой
+# список форматов — отсюда «Requested format is not available». Поэтому пробуем по
+# очереди: сначала клиенты без PO-токена, потом резервные, в конце — дефолт yt-dlp.
+_YT_CLIENTS = (
+    ["android_vr", "web_embedded", "tv_simply"],
+    ["tv_simply", "mweb", "web_safari"],
+    None,  # None = родные клиенты yt-dlp по умолчанию
+)
 
 
 def _resolve_sync(target: str) -> dict:
     """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
     import yt_dlp
 
-    opts = {
+    base = {
         "format": "bestaudio/best",
         "noplaylist": True, "quiet": True, "no_warnings": True,
         "skip_download": True, "socket_timeout": 15, "cachedir": False,
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        "retries": 3,
     }
     if os.path.exists(COOKIES_FILE):
-        opts["cookiefile"] = COOKIES_FILE
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
-    if (info or {}).get("_type") == "playlist":
-        entries = [e for e in (info.get("entries") or []) if e]
-        if not entries:
-            raise RuntimeError("Плейлист пустой")
-        info = entries[0]
-    stream = _pick_stream(info)
-    if not stream:
-        raise RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
-    return {
-        "title": (info.get("title") or target)[:120],
-        "stream_url": stream,
-        "webpage_url": info.get("webpage_url") or target,
-        "duration": info.get("duration"),
-        "thumbnail": info.get("thumbnail"),
-        "ts": time.time(),
-    }
+        base["cookiefile"] = COOKIES_FILE
+
+    last_err = None
+    for clients in _YT_CLIENTS:
+        opts = dict(base)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+        except Exception as e:
+            last_err = e
+            continue
+
+        if (info or {}).get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                last_err = RuntimeError("Плейлист пустой")
+                continue
+            info = entries[0]
+
+        stream = _pick_stream(info or {})
+        if not stream:
+            last_err = RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
+            continue
+
+        return {
+            "title": (info.get("title") or target)[:120],
+            "stream_url": stream,
+            "webpage_url": info.get("webpage_url") or target,
+            "duration": info.get("duration"),
+            "thumbnail": info.get("thumbnail"),
+            "ts": time.time(),
+        }
+
+    raise last_err or RuntimeError("не удалось разобрать трек")
 
 
 async def _resolve_youtube(target: str) -> dict:
