@@ -310,6 +310,39 @@ def _fx_line(fx: dict) -> str:
     return ", ".join(bits)
 
 
+_CAPS = None
+
+
+def _ffmpeg_caps() -> set:
+    """Какие сетевые опции реально знает этот ffmpeg.
+
+    На хостинге обычно статическая сборка из imageio-ffmpeg, и часть опций
+    (`-reconnect` и компания) в ней отсутствует. Если передать такую опцию,
+    ffmpeg отвечает «Option reconnect not found» и вообще не открывает поток —
+    в Discord это выглядит как «No audio was received». Поэтому спрашиваем
+    у бинарника, что он умеет, и подставляем только это.
+    """
+    global _CAPS
+    if _CAPS is None:
+        _CAPS = set()
+        exe = _ffmpeg_exe()
+        if exe:
+            try:
+                import subprocess
+
+                out = subprocess.run(
+                    [exe, "-hide_banner", "-h", "protocol=https"],
+                    capture_output=True, text=True, errors="replace", timeout=20,
+                ).stdout or ""
+                for opt in ("reconnect", "reconnect_streamed", "reconnect_delay_max"):
+                    if f"-{opt} " in out or f"-{opt}\n" in out:
+                        _CAPS.add(opt)
+            except Exception:
+                pass
+        _log(f"ffmpeg умеет: {', '.join(sorted(_CAPS)) or '—'}")
+    return _CAPS
+
+
 def _before_options(source: str, at: int = 0):
     """Опции ДО входного файла: перемотка и сетевые страховки.
 
@@ -319,13 +352,23 @@ def _before_options(source: str, at: int = 0):
 
     Локальный файл с «-reconnect» ffmpeg не открывает вообще: он отвечает
     «Option reconnect not found → Error opening input file», и трек из библиотеки
-    молча не запускался, хотя голосовое подключалось.
+    молча не запускался, хотя голосовое подключалось. Та же беда на статических
+    сборках хостинга — поэтому опции добавляем только те, что сборка знает.
     """
     parts = []
     if at:
         parts.append(f"-ss {int(at)}")
     if str(source).startswith("http"):
-        parts.append(FFMPEG_BEFORE)
+        caps = _ffmpeg_caps()
+        net = []
+        if "reconnect" in caps:
+            net.append("-reconnect 1")
+        if "reconnect_streamed" in caps:
+            net.append("-reconnect_streamed 1")
+        if "reconnect_delay_max" in caps:
+            net.append("-reconnect_delay_max 5")
+        if net:
+            parts.append(" ".join(net))
     return " ".join(parts) or None
 
 
@@ -437,6 +480,115 @@ _YT_CLIENTS = (
 )
 
 
+# Публичные зеркала YouTube. Нужны, когда yt-dlp не может получить аудио напрямую:
+# IP хостинга в бане у YouTube или на аккаунте включён SABR-only эксперимент.
+# Бесплатно, без прокси и куки, но зеркала иногда падают — перебираем по очереди.
+_MIRRORS_INVIDIOUS = (
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+    "https://invidious.f5.si",
+    "https://iv.melmac.space",
+    "https://invidious.privacyredirect.com",
+)
+_MIRRORS_PIPED = (
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+)
+
+
+def _video_id(target: str) -> str:
+    import re
+    m = re.search(r"(?:v=|/shorts/|/embed/|youtu\.be/)([A-Za-z0-9_-]{11})", target or "")
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", (target or "").strip()):
+        return target.strip()
+    return ""
+
+
+def _http_json(url: str, timeout: float = 7.0) -> dict:
+    import json
+    import urllib.request
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _mirror_sync(target: str) -> dict:
+    """Достаёт аудиопоток через публичные зеркала YouTube. Блокирующая — в потоке."""
+    vid = _video_id(target)
+    if not vid:
+        return {}
+
+    # 1) Invidious
+    for base in _MIRRORS_INVIDIOUS:
+        try:
+            data = _http_json(
+                f"{base}/api/v1/videos/{vid}"
+                "?fields=title,author,lengthSeconds,adaptiveFormats,videoThumbnails&local=true"
+            )
+        except Exception:
+            continue
+        best, best_br = "", -1
+        for f in (data.get("adaptiveFormats") or []):
+            if "audio" not in str(f.get("type") or ""):
+                continue
+            url = f.get("url") or ""
+            if not url:
+                continue
+            try:
+                br = int(f.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                br = 0
+            if br > best_br:
+                best, best_br = url, br
+        if best:
+            thumbs = data.get("videoThumbnails") or []
+            return {
+                "title": (data.get("title") or target)[:120],
+                "stream_url": best,
+                "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+                "duration": data.get("lengthSeconds"),
+                "thumbnail": (thumbs[0].get("url") if thumbs else None),
+                "ts": time.time(),
+            }
+
+    # 2) Piped
+    for base in _MIRRORS_PIPED:
+        try:
+            data = _http_json(f"{base}/streams/{vid}")
+        except Exception:
+            continue
+        best, best_br = "", -1
+        for s in (data.get("audioStreams") or []):
+            url = s.get("url") or ""
+            if not url:
+                continue
+            try:
+                br = int(s.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                br = 0
+            if br > best_br:
+                best, best_br = url, br
+        if best:
+            return {
+                "title": (data.get("title") or target)[:120],
+                "stream_url": best,
+                "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+                "duration": data.get("duration"),
+                "thumbnail": data.get("thumbnailUrl"),
+                "ts": time.time(),
+            }
+
+    return {}
+
+
 def _resolve_sync(target: str) -> dict:
     """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
     import yt_dlp
@@ -458,9 +610,9 @@ def _resolve_sync(target: str) -> dict:
         has_cookies = False
 
     last_err = None
-    # Сначала клиенты с куки (если файл есть), затем без: просроченные куки YouTube
-    # тоже дают «форматы не совпали», а без них трек часто находится.
-    for use_cookies in ((True, False) if has_cookies else (False,)):
+    # Сначала без куки, потом с ними: на аккаунтах с SABR-экспериментом куки дают
+    # пустой список форматов, а анонимный запрос часто работает.
+    for use_cookies in ((False, True) if has_cookies else (False,)):
         for clients in _YT_CLIENTS:
             opts = dict(base)
             if use_cookies:
@@ -494,6 +646,15 @@ def _resolve_sync(target: str) -> dict:
                 "thumbnail": info.get("thumbnail"),
                 "ts": time.time(),
             }
+
+    # Последний шанс: публичные зеркала YouTube (бесплатно, без прокси и куки).
+    try:
+        mirrored = _mirror_sync(target)
+    except Exception:
+        mirrored = {}
+    if mirrored:
+        _log("YouTube напрямую не отдал трек — взял через зеркало")
+        return mirrored
 
     raise last_err or RuntimeError("не удалось разобрать трек")
 
