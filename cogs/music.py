@@ -417,12 +417,36 @@ def _has_login_in(path: str) -> bool:
     return {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names
 
 
+def _write_embedded_cookies() -> str:
+    """Куки, вшитые в репозиторий (yt_cookies.py).
+
+    Нужны, когда на хостинге нет файла с куки входа: залить файл руками
+    получается не у всех, а деплой иногда не забирает cookies.txt.
+    """
+    try:
+        import base64
+
+        from yt_cookies import COOKIES_B64
+    except Exception:
+        return ""
+    path = os.path.join(BASE_DIR, "yt_cookies.txt")
+    try:
+        raw = base64.b64decode(COOKIES_B64)
+        if not os.path.exists(path) or os.path.getsize(path) != len(raw):
+            with open(path, "wb") as f:
+                f.write(raw)
+        return path
+    except Exception:
+        return ""
+
+
 def _find_cookies() -> str:
     """Ищет файл с куки в корне проекта, как бы он ни назывался.
 
     Люди сохраняют экспорт как «www.youtube.com_cookies (3).txt» — бот раньше
     читал только cookies.txt и молча работал без куки. Теперь берём самый
     подходящий файл с «cookie» в имени: сначала с куки входа, потом самый свежий.
+    Если файла с входом нет — достаём вшитые куки из yt_cookies.py.
     """
     import glob
 
@@ -430,6 +454,12 @@ def _find_cookies() -> str:
     for p in glob.glob(os.path.join(BASE_DIR, "*.txt")):
         if "cookie" in os.path.basename(p).lower():
             found.add(p)
+
+    if not any(_has_login_in(p) for p in found):
+        embedded = _write_embedded_cookies()
+        if embedded:
+            found.add(embedded)
+
     if not found:
         return os.path.join(BASE_DIR, "cookies.txt")
 
