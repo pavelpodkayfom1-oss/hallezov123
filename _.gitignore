@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+*.log
+
+# Пароли входа на сайт: репа публичная, поэтому файл живёт только на хостинге
+panel_access.json
+ai_taste.json
+panel_state.json
+
+# Куки YouTube/Google: живут только в Files на хостинге и НИКОГДА не попадают в git.
+# Репозиторий публичный, по этим файлам можно зайти в аккаунт.
+cookies.txt
+cookies*.txt
+*cookies*.txt
+yt_cookies*
+
+# Database
+*.db
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
