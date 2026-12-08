@@ -282,7 +282,7 @@ async def _watchdog():
 
 
 def _ensure_ytdlp():
-    """YouTube ломает yt-dlp почти каждый месяц. Если пакет старше ~30 дней —
+    """YouTube ломает yt-dlp почти каждый месяц. Если пакет старше ~14 дней —
     обновляем его ДО первого импорта yt_dlp (он грузится лениво, внутри когов),
     иначе треки перестают находиться с «Requested format is not available»."""
     try:
@@ -290,11 +290,13 @@ def _ensure_ytdlp():
         import subprocess
         import importlib.metadata
 
-        try:
-            ver = importlib.metadata.version("yt-dlp")
-        except importlib.metadata.PackageNotFoundError:
-            ver = ""
+        def _ver() -> str:
+            try:
+                return importlib.metadata.version("yt-dlp")
+            except importlib.metadata.PackageNotFoundError:
+                return ""
 
+        ver = _ver()
         age = None
         parts = ver.split(".")
         if len(parts) >= 3:
@@ -304,14 +306,21 @@ def _ensure_ytdlp():
             except ValueError:
                 age = None
 
-        if age is not None and age < 30:
+        if age is not None and age < 14:
+            print(f"🎬 yt-dlp {ver} — свежий, обновление не нужно", flush=True)
             return
         print(f"🔄 yt-dlp {ver or 'не установлен'} устарел ({age} дн.) — обновляю…", flush=True)
-        subprocess.run(
+        proc = subprocess.run(
             [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check", "yt-dlp"],
             check=False, timeout=300,
         )
-        print("✅ yt-dlp обновлён", flush=True)
+        new_ver = _ver()
+        if proc.returncode == 0 and new_ver != ver:
+            print(f"✅ yt-dlp обновлён: {ver or '—'} → {new_ver}", flush=True)
+        elif proc.returncode == 0:
+            print(f"✅ yt-dlp уже последний ({new_ver})", flush=True)
+        else:
+            print(f"⚠️ pip вернул код {proc.returncode} — yt-dlp остался {new_ver or 'не установлен'}", flush=True)
     except Exception as e:
         print(f"⚠️ Обновление yt-dlp пропущено: {e}", flush=True)
 
