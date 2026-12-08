@@ -478,13 +478,29 @@ def _pick_stream(info: dict):
     return cands[0] if cands else None
 
 
+def _cookies_have_login() -> bool:
+    """Есть ли в cookies.txt куки входа. Файл из инкогнито-окна выглядит валидным,
+    но в нём только анонимные куки — YouTube с ним всё равно просит вход."""
+    try:
+        with open(COOKIES_FILE, "r", encoding="utf-8", errors="replace") as f:
+            names = {line.split("\t")[5] for line in f
+                     if not line.startswith("#") and len(line.split("\t")) >= 7}
+    except OSError:
+        return False
+    return {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names
+
+
 def _cookies_line() -> str:
     """Что видно в консоли хостинга про куки: без них YouTube считает запросы ботом."""
     if not os.path.exists(COOKIES_FILE):
         return (f"cookies: НЕТ — файла {COOKIES_FILE} нет, YouTube будет отвечать "
                 "«Sign in to confirm you're not a bot». Положи cookies.txt во вкладку Files")
+    if not _cookies_have_login():
+        return (f"cookies: файл есть ({_cookies_fingerprint()}), но это куки БЕЗ ВХОДА — "
+                "экспорт из окна, где не был залогинен YouTube. Нужен экспорт из "
+                "залогиненного аккаунта (Get cookies.txt LOCALLY)")
     days = (time.time() - os.path.getmtime(COOKIES_FILE)) / 86400
-    return f"cookies: есть — {COOKIES_FILE}, файлу {days:.0f} дн."
+    return f"cookies: есть — {COOKIES_FILE}, файлу {days:.0f} дн., вход подтверждён"
 
 
 def _yt_problem(raw: str) -> str:
@@ -494,6 +510,11 @@ def _yt_problem(raw: str) -> str:
         return ("Трек для взрослых — YouTube требует куки аккаунта 18+. Положи cookies.txt "
                 "во вкладку Files на хостинге, рестарт не нужен.")
     if "sign in to confirm" in low or "not a bot" in low:
+        if os.path.exists(COOKIES_FILE) and not _cookies_have_login():
+            return ("Файл `cookies.txt` есть, но в нём **нет входа** — он снят из окна, где "
+                    "ты не был залогинен в YouTube. Зайди в аккаунт на youtube.com "
+                    "(вверху должна быть аватарка), потом экспорт через "
+                    "«Get cookies.txt LOCALLY» и заново залей в Files.")
         if os.path.exists(COOKIES_FILE):
             return ("YouTube не пускает запросы с этого сервера: IP хостинга помечен как "
                     "робот, и даже вход по куки не помогает.\n\n"
@@ -537,7 +558,9 @@ def _resolve_sync(target: str) -> dict:
     """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
     import yt_dlp
 
-    has_cookies = os.path.exists(COOKIES_FILE)
+    # Файл без куки входа (экспорт из незалогиненного окна) только вредит:
+    # YouTube считает такой запрос анонимным и требует «подтверди, что не бот».
+    has_cookies = os.path.exists(COOKIES_FILE) and _cookies_have_login()
     base = {
         "format": "bestaudio/best",
         "noplaylist": True, "quiet": True, "no_warnings": True,
