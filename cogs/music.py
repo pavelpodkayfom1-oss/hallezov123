@@ -411,9 +411,15 @@ def _yt_problem(raw: str) -> str:
     if "video unavailable" in low or "private video" in low:
         return "Видео недоступно: приватное, удалённое или только по ссылке."
     if "requested format is not available" in low or "no suitable formats" in low:
-        return ("YouTube не отдал аудиодорожку — форматы не совпали. Обычно лечится "
-                "обновлением `yt-dlp` (`pip install -U yt-dlp`) и перезапуском бота, "
-                "либо возьми трек из библиотеки семьи.")
+        if os.path.exists(COOKIES_FILE):
+            return ("YouTube отдал неполный список форматов — обычно это значит, что "
+                    "`cookies.txt` устарел или отозван. Скачай свежие куки из браузера, где "
+                    "залогинен YouTube (расширение «Get cookies.txt LOCALLY»), и замени "
+                    "`cookies.txt` рядом с `main.py`. Рестарт не нужен.\n\n"
+                    "Если и со свежими куки так же — IP хостинга забанен, нужен прокси "
+                    "(`YT_PROXY` в `.env`).")
+        return ("YouTube не отдал аудиодорожку — форматы не совпали. Обнови `yt-dlp` "
+                "(`pip install -U yt-dlp`) и перезапусти бота, либо возьми трек из библиотеки.")
     if "timed out" in low or "http error 5" in low or "too many requests" in low:
         return "YouTube не ответил вовремя — попробуй через минуту или возьми трек из библиотеки."
     return f"YouTube не отдал трек: {raw[:160]}"
@@ -442,6 +448,10 @@ def _resolve_sync(target: str) -> dict:
         "skip_download": True, "socket_timeout": 15, "cachedir": False,
         "retries": 3,
     }
+    # Если IP хостинга в бане у YouTube — можно гонять через прокси: YT_PROXY в .env
+    _proxy = (os.getenv("YT_PROXY") or "").strip()
+    if _proxy:
+        base["proxy"] = _proxy
 
     last_err = None
     # Сначала клиенты с куки (если файл есть), затем без: просроченные куки YouTube
