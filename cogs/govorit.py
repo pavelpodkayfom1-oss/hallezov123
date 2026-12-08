@@ -148,7 +148,12 @@ def voice_user_channel(inter) -> Optional[disnake.VoiceChannel]:
 
 async def tts_save(text: str, s: dict, path: str):
     """Озвучка с запасными вариантами: если сервис не принимает заданную высоту
-    или скорость, пробуем мягче, затем обычным голосом по умолчанию."""
+    или скорость, пробуем мягче, затем обычным голосом по умолчанию.
+
+    Сервис Microsoft периодически рвёт соединение на ровном месте
+    («ConnectionClosedBeforeAudio» / «No audio was received»), поэтому каждый
+    вариант пробуем дважды с паузой — один и тот же запрос со второго раза проходит.
+    """
     attempts = [
         {"rate": f"{s['rate']:+d}%", "pitch": f"{s['pitch']:+d}Hz"},
         {"rate": f"{s['rate']:+d}%"},
@@ -156,13 +161,15 @@ async def tts_save(text: str, s: dict, path: str):
     ]
     last = None
     for kw in attempts:
-        try:
-            await edge_tts.Communicate(text, s.get("voice") or DEFAULT["voice"], **kw).save(path)
-            if os.path.getsize(path) > 0:
-                return
-            last = RuntimeError("сервис вернул пустой звук")
-        except Exception as e:
-            last = e
+        for try_no in range(2):
+            try:
+                await edge_tts.Communicate(text, s.get("voice") or DEFAULT["voice"], **kw).save(path)
+                if os.path.getsize(path) > 0:
+                    return
+                last = RuntimeError("сервис вернул пустой звук")
+            except Exception as e:
+                last = e
+            await asyncio.sleep(0.4 + 0.4 * try_no)
     try:
         await edge_tts.Communicate(text, DEFAULT["voice"]).save(path)
         if os.path.getsize(path) > 0:
@@ -170,7 +177,15 @@ async def tts_save(text: str, s: dict, path: str):
     except Exception:
         pass
     detail = str(last)[:180]
-    hint = " На хостинге нужна edge-tts 7.3.1+: выполни pip install -U \"edge-tts>=7.3.1\" и перезапусти бота." if "403" in detail else ""
+    low = detail.lower()
+    if "403" in detail or "401" in detail:
+        hint = (" На хостинге нужна edge-tts 7.4+: выполни "
+                "pip install -U \"edge-tts\" и перезапусти бота.")
+    elif "no audio" in low or "closed" in low or "1006" in low or "temporary" in low:
+        hint = (" Это сбой на стороне сервиса озвучки Microsoft — обычно проходит через "
+                "минуту, просто повтори команду.")
+    else:
+        hint = ""
     raise RuntimeError(f"Сервис озвучки не ответил ({detail}).{hint}")
 
 
