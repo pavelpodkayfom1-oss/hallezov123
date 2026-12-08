@@ -298,25 +298,30 @@ def _ensure_ytdlp():
 
         before_ydlp = _ver("yt-dlp")
         before_ejs = _ver("yt-dlp-ejs")
-        print(f"🎬 yt-dlp {before_ydlp or '—'}, yt-dlp-ejs {before_ejs or '—'} — проверяю обновления…",
-              flush=True)
+        before_tts = _ver("edge-tts")
+        print(f"🎬 yt-dlp {before_ydlp or '—'}, yt-dlp-ejs {before_ejs or '—'}, "
+              f"edge-tts {before_tts or '—'} — проверяю обновления…", flush=True)
 
         proc = subprocess.run(
             [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check",
-             "-q", "yt-dlp", "yt-dlp-ejs"],
+             "-q", "yt-dlp", "yt-dlp-ejs", "edge-tts"],
             check=False, timeout=300,
         )
         after_ydlp = _ver("yt-dlp")
         after_ejs = _ver("yt-dlp-ejs")
+        after_tts = _ver("edge-tts")
 
         if proc.returncode != 0:
             print(f"⚠️ pip вернул код {proc.returncode} — остаёмся на "
-                  f"yt-dlp {after_ydlp or '—'}, ejs {after_ejs or '—'}", flush=True)
-        elif (after_ydlp, after_ejs) != (before_ydlp, before_ejs):
+                  f"yt-dlp {after_ydlp or '—'}, ejs {after_ejs or '—'}, "
+                  f"edge-tts {after_tts or '—'}", flush=True)
+        elif (after_ydlp, after_ejs, after_tts) != (before_ydlp, before_ejs, before_tts):
             print(f"✅ Обновлено: yt-dlp {before_ydlp or '—'} → {after_ydlp}, "
-                  f"ejs {before_ejs or '—'} → {after_ejs}", flush=True)
+                  f"ejs {before_ejs or '—'} → {after_ejs}, "
+                  f"edge-tts {before_tts or '—'} → {after_tts}", flush=True)
         else:
-            print(f"✅ yt-dlp {after_ydlp}, ejs {after_ejs} — уже последние", flush=True)
+            print(f"✅ yt-dlp {after_ydlp}, ejs {after_ejs}, edge-tts {after_tts} — уже последние",
+                  flush=True)
 
         if not after_ejs:
             print("⚠️ yt-dlp-ejs не установился — YouTube может отдавать пустой список "
