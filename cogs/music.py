@@ -404,7 +404,46 @@ def _ffmpeg_exe():
 # подряд поднимают бота до лимита хостинга посреди эфира.
 YT_HOSTS = ("youtube.com", "youtu.be", "music.youtube.com")
 # Куки с хостинга (файл рядом с main.py, в git не попадает) — для возрастных треков
-COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
+def _has_login_in(path: str) -> bool:
+    """Есть ли в файле куки входа (SID/HSID/SAPISID/LOGIN_INFO)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            names = {line.split("\t")[5] for line in f
+                     if not line.startswith("#") and len(line.split("\t")) >= 7}
+    except OSError:
+        return False
+    except Exception:
+        return False
+    return {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names
+
+
+def _find_cookies() -> str:
+    """Ищет файл с куки в корне проекта, как бы он ни назывался.
+
+    Люди сохраняют экспорт как «www.youtube.com_cookies (3).txt» — бот раньше
+    читал только cookies.txt и молча работал без куки. Теперь берём самый
+    подходящий файл с «cookie» в имени: сначала с куки входа, потом самый свежий.
+    """
+    import glob
+
+    found = set()
+    for p in glob.glob(os.path.join(BASE_DIR, "*.txt")):
+        if "cookie" in os.path.basename(p).lower():
+            found.add(p)
+    if not found:
+        return os.path.join(BASE_DIR, "cookies.txt")
+
+    def score(path: str):
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        return (1 if _has_login_in(path) else 0, mtime)
+
+    return max(found, key=score)
+
+
+COOKIES_FILE = _find_cookies()
 _YT_SEM = None
 _LAST_TRIED = ""
 
@@ -479,19 +518,15 @@ def _pick_stream(info: dict):
 
 
 def _cookies_have_login() -> bool:
-    """Есть ли в cookies.txt куки входа. Файл из инкогнито-окна выглядит валидным,
-    но в нём только анонимные куки — YouTube с ним всё равно просит вход."""
-    try:
-        with open(COOKIES_FILE, "r", encoding="utf-8", errors="replace") as f:
-            names = {line.split("\t")[5] for line in f
-                     if not line.startswith("#") and len(line.split("\t")) >= 7}
-    except OSError:
-        return False
-    return {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names
+    """Есть ли в найденном файле куки входа. Экспорт из окна без логина выглядит
+    валидным, но в нём только анонимные куки — YouTube с ним всё равно просит вход."""
+    return _has_login_in(COOKIES_FILE)
 
 
 def _cookies_line() -> str:
     """Что видно в консоли хостинга про куки: без них YouTube считает запросы ботом."""
+    global COOKIES_FILE
+    COOKIES_FILE = _find_cookies()
     if not os.path.exists(COOKIES_FILE):
         return (f"cookies: НЕТ — файла {COOKIES_FILE} нет, YouTube будет отвечать "
                 "«Sign in to confirm you're not a bot». Положи cookies.txt во вкладку Files")
@@ -557,6 +592,9 @@ _YT_CLIENTS = (
 def _resolve_sync(target: str) -> dict:
     """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
     import yt_dlp
+
+    global COOKIES_FILE
+    COOKIES_FILE = _find_cookies()
 
     # Файл без куки входа (экспорт из незалогиненного окна) только вредит:
     # YouTube считает такой запрос анонимным и требует «подтверди, что не бот».
