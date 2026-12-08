@@ -496,7 +496,12 @@ async def _resolve_youtube(target: str) -> dict:
                                "и перезапусти бота")
         except Exception as e:
             raw = str(e)
-            _log(f"разбор не удался: {raw[:220]}")
+            try:
+                import yt_dlp as _yd
+                _yv = getattr(_yd.version, "__version__", "?")
+            except Exception:
+                _yv = "?"
+            _log(f"разбор не удался (yt-dlp {_yv}): {raw[:220]}")
             raise RuntimeError(_yt_problem(raw))
         finally:
             _trim()
