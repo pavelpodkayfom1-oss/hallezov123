@@ -426,6 +426,7 @@ def _yt_problem(raw: str) -> str:
 _YT_CLIENTS = (
     ["android_vr", "web_embedded", "tv_simply"],
     ["tv_simply", "mweb", "web_safari"],
+    ["ios", "android", "tv", "web"],  # запасной набор для старых версий yt-dlp
     None,  # None = родные клиенты yt-dlp по умолчанию
 )
 
