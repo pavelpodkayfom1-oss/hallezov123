@@ -16,6 +16,10 @@ panel_access.json
 ai_taste.json
 panel_state.json
 
+# Куки YouTube: живут только в Files на хостинге. Если они в git, деплой
+# перетирает свежий файл старым и музыка снова перестаёт играть.
+cookies.txt
+
 # Database
 *.db
 
