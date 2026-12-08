@@ -414,6 +414,52 @@ def _is_yt(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in YT_HOSTS)
 
 
+def _cookies_fingerprint() -> str:
+    """Короткий отпечаток cookies.txt: видно, тот ли файл лежит на хосте.
+
+    Без него «куки: есть» ничего не говорит: файл может быть старым и мёртвым,
+    а выглядеть так же. Пишем размер, время изменения и жив ли вход (есть ли SID).
+    """
+    try:
+        st = os.stat(COOKIES_FILE)
+    except OSError:
+        return "нет файла"
+    has_login = "?"
+    try:
+        with open(COOKIES_FILE, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        names = {line.split("\t")[5] for line in text.splitlines()
+                 if not line.startswith("#") and len(line.split("\t")) >= 7}
+        has_login = "да" if {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names else "НЕТ"
+    except Exception:
+        has_login = "?"
+    import datetime
+    when = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d.%m %H:%M")
+    return f"{st.st_size} Б, изменён {when}, вход: {has_login}"
+
+
+def _clock_skew() -> str:
+    """Насколько часы хоста расходятся с реальным временем.
+
+    Куки Google подписаны временем: если часы на контейнере убежали хотя бы на
+    пару минут, YouTube считает сессию недействительной и просит «sign in»,
+    хотя файл куки свежий. По логу это сразу видно.
+    """
+    try:
+        import email.utils
+        import urllib.request
+
+        req = urllib.request.Request("https://www.google.com/generate_204", method="HEAD")
+        with urllib.request.urlopen(req, timeout=6) as r:
+            date = r.headers.get("Date")
+        if not date:
+            return "?"
+        server = email.utils.parsedate_to_datetime(date).timestamp()
+        return f"{time.time() - server:+.0f} с"
+    except Exception:
+        return "?"
+
+
 def _pick_stream(info: dict):
     """Адрес аудиопотока из кучи формат, которые вернул YouTube.
 
@@ -563,9 +609,9 @@ async def _resolve_youtube(target: str) -> dict:
                 _yv = getattr(_yd.version, "__version__", "?")
             except Exception:
                 _yv = "?"
-            _log(f"разбор не удался (yt-dlp {_yv}, куки: "
-                 f"{'есть' if os.path.exists(COOKIES_FILE) else 'нет'}, "
-                 f"прокси: {'есть' if (os.getenv('YT_PROXY') or '').strip() else 'нет'}"
+            _log(f"разбор не удался (yt-dlp {_yv}, куки: {_cookies_fingerprint()}, "
+                 f"прокси: {'есть' if (os.getenv('YT_PROXY') or '').strip() else 'нет'}, "
+                 f"часы: {_clock_skew()}"
                  f"{' | ' + _LAST_TRIED if _LAST_TRIED else ''}): {raw[:180]}")
             raise RuntimeError(_yt_problem(raw))
         finally:
