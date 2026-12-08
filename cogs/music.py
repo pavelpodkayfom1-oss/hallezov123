@@ -494,8 +494,14 @@ def _yt_problem(raw: str) -> str:
         return ("Трек для взрослых — YouTube требует куки аккаунта 18+. Положи cookies.txt "
                 "во вкладку Files на хостинге, рестарт не нужен.")
     if "sign in to confirm" in low or "not a bot" in low:
-        return ("YouTube не отдаёт трек: он решил, что это робот. Лечится свежим `cookies.txt` "
-                "во вкладке Files на хостинге (рядом с `main.py`) — рестарт не нужен.\n\n"
+        if os.path.exists(COOKIES_FILE):
+            return ("YouTube не пускает запросы с этого сервера: IP хостинга помечен как "
+                    "робот, и даже вход по куки не помогает.\n\n"
+                    "Что работает: включить трек из **библиотеки семьи** (там YouTube не "
+                    "нужен) или поставить прокси — `YT_PROXY=...` в `.env`, тогда бот пойдёт "
+                    "с обычного IP.")
+        return ("YouTube не отдаёт трек: он решил, что это робот. Положи свежий `cookies.txt` "
+                "во вкладку Files на хостинге (рядом с `main.py`) — рестарт не нужен.\n\n"
                 "А пока можно включить то, что уже лежит в библиотеке семьи: там YouTube не "
                 "трогает трек.")
     if "video unavailable" in low or "private video" in low:
@@ -586,8 +592,37 @@ def _resolve_sync(target: str) -> dict:
                 "ts": time.time(),
             }
 
+    # Отдельная попытка по IPv4: часть хостингов отдаёт запросы по IPv6, а YouTube
+    # такие адреса массово метит как «бот» — принудительный IPv4 часто помогает.
+    if last_err is not None and ("not a bot" in str(last_err).lower()
+                                 or "sign in" in str(last_err).lower()):
+        for use_cookies in ((True, False) if has_cookies else (False,)):
+            opts = dict(base, source_address="0.0.0.0")
+            if use_cookies:
+                opts["cookiefile"] = COOKIES_FILE
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(target, download=False)
+                if (info or {}).get("_type") == "playlist":
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    info = entries[0] if entries else info
+                stream = _pick_stream(info or {})
+                if stream:
+                    tried.append("ipv4/ok")
+                    return {
+                        "title": (info.get("title") or target)[:120],
+                        "stream_url": stream,
+                        "webpage_url": info.get("webpage_url") or target,
+                        "duration": info.get("duration"),
+                        "thumbnail": info.get("thumbnail"),
+                        "ts": time.time(),
+                    }
+            except Exception as e:
+                last_err = e
+                tried.append(("куки" if use_cookies else "без куки") + "/ipv4-ошибка")
+
     global _LAST_TRIED
-    _LAST_TRIED = " · ".join(tried[-8:]) or "—"
+    _LAST_TRIED = " · ".join(tried[-10:]) or "—"
     raise last_err or RuntimeError("не удалось разобрать трек")
 
 
