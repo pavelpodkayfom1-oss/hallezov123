@@ -452,6 +452,10 @@ def _resolve_sync(target: str) -> dict:
     _proxy = (os.getenv("YT_PROXY") or "").strip()
     if _proxy:
         base["proxy"] = _proxy
+        # С прокси куки только мешают: аккаунт может быть в эксперименте YouTube
+        # (SABR-only), и тогда вход отдаёт пустой список форматов. Через прокси
+        # анонимный запрос работает как с обычного домашнего IP.
+        has_cookies = False
 
     last_err = None
     # Сначала клиенты с куки (если файл есть), затем без: просроченные куки YouTube
