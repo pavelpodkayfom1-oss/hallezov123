@@ -434,47 +434,51 @@ def _resolve_sync(target: str) -> dict:
     """Блокирующий разбор через yt-dlp — его уводит в отдельный поток вызывающий."""
     import yt_dlp
 
+    has_cookies = os.path.exists(COOKIES_FILE)
     base = {
         "format": "bestaudio/best",
         "noplaylist": True, "quiet": True, "no_warnings": True,
         "skip_download": True, "socket_timeout": 15, "cachedir": False,
         "retries": 3,
     }
-    if os.path.exists(COOKIES_FILE):
-        base["cookiefile"] = COOKIES_FILE
 
     last_err = None
-    for clients in _YT_CLIENTS:
-        opts = dict(base)
-        if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(target, download=False)
-        except Exception as e:
-            last_err = e
-            continue
-
-        if (info or {}).get("_type") == "playlist":
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                last_err = RuntimeError("Плейлист пустой")
+    # Сначала клиенты с куки (если файл есть), затем без: просроченные куки YouTube
+    # тоже дают «форматы не совпали», а без них трек часто находится.
+    for use_cookies in ((True, False) if has_cookies else (False,)):
+        for clients in _YT_CLIENTS:
+            opts = dict(base)
+            if use_cookies:
+                opts["cookiefile"] = COOKIES_FILE
+            if clients:
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(target, download=False)
+            except Exception as e:
+                last_err = e
                 continue
-            info = entries[0]
 
-        stream = _pick_stream(info or {})
-        if not stream:
-            last_err = RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
-            continue
+            if (info or {}).get("_type") == "playlist":
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    last_err = RuntimeError("Плейлист пустой")
+                    continue
+                info = entries[0]
 
-        return {
-            "title": (info.get("title") or target)[:120],
-            "stream_url": stream,
-            "webpage_url": info.get("webpage_url") or target,
-            "duration": info.get("duration"),
-            "thumbnail": info.get("thumbnail"),
-            "ts": time.time(),
-        }
+            stream = _pick_stream(info or {})
+            if not stream:
+                last_err = RuntimeError("в ответе нет аудиопотока — попробуй другую ссылку")
+                continue
+
+            return {
+                "title": (info.get("title") or target)[:120],
+                "stream_url": stream,
+                "webpage_url": info.get("webpage_url") or target,
+                "duration": info.get("duration"),
+                "thumbnail": info.get("thumbnail"),
+                "ts": time.time(),
+            }
 
     raise last_err or RuntimeError("не удалось разобрать трек")
 
