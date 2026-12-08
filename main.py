@@ -281,7 +281,45 @@ async def _watchdog():
         await asyncio.sleep(30)
 
 
+def _ensure_ytdlp():
+    """YouTube ломает yt-dlp почти каждый месяц. Если пакет старше ~30 дней —
+    обновляем его ДО первого импорта yt_dlp (он грузится лениво, внутри когов),
+    иначе треки перестают находиться с «Requested format is not available»."""
+    try:
+        import datetime
+        import subprocess
+        import importlib.metadata
+
+        try:
+            ver = importlib.metadata.version("yt-dlp")
+        except importlib.metadata.PackageNotFoundError:
+            ver = ""
+
+        age = None
+        parts = ver.split(".")
+        if len(parts) >= 3:
+            try:
+                built = datetime.date(int(parts[0]), int(parts[1]), int(parts[2]))
+                age = (datetime.date.today() - built).days
+            except ValueError:
+                age = None
+
+        if age is not None and age < 30:
+            return
+        print(f"🔄 yt-dlp {ver or 'не установлен'} устарел ({age} дн.) — обновляю…", flush=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check", "yt-dlp"],
+            check=False, timeout=300,
+        )
+        print("✅ yt-dlp обновлён", flush=True)
+    except Exception as e:
+        print(f"⚠️ Обновление yt-dlp пропущено: {e}", flush=True)
+
+
 async def main():
+    # Ставим свежий yt-dlp до загрузки когов: музыка импортирует его лениво.
+    await asyncio.to_thread(_ensure_ytdlp)
+
     # Деплой из git возвращает *.json/*.db к закоммиченной версии. Поднимаем последний
     # снимок бота ДО загрузки когов — иначе они прочитают откатанные настройки.
     try:
