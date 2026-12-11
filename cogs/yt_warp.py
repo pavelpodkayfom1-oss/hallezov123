@@ -164,8 +164,12 @@ def _start_wireproxy(wireproxy: str, profile: str) -> None:
         if _port_open(SOCKS_PORT):
             return
         if _proc.poll() is not None:
-            raise RuntimeError(f"wireproxy сразу завершился (код {_proc.returncode}), "
-                               f"смотри .warp/wireproxy.log")
+            try:
+                with open(os.path.join(WARP_DIR, "wireproxy.log"), "rb") as lf:
+                    tail = lf.read()[-500:].decode("utf-8", "replace").strip()
+            except Exception:
+                tail = ""
+            raise RuntimeError(f"wireproxy сразу завершился (код {_proc.returncode}): {tail}")
         time.sleep(0.5)
     raise RuntimeError("wireproxy не открыл порт за 15 секунд")
 
