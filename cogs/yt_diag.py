@@ -65,7 +65,7 @@ def _attempt(tag: str, extra: dict) -> None:
             continue
         if any(k in low for k in KEYS) and shown < 8:
             _SEEN.add(line)
-            _log(f"    {line[:170]}")
+            _log(f"    {line[:700] if 'error solving' in low or 'sabr' in low else line[:170]}")
             shown += 1
 
 
