@@ -613,6 +613,7 @@ def _yt_problem(raw: str) -> str:
 # список форматов — отсюда «Requested format is not available». Поэтому пробуем по
 # очереди: сначала клиенты без PO-токена, потом резервные, в конце — дефолт yt-dlp.
 _YT_CLIENTS = (
+    ["web_safari", "mweb"],  # с PO-токеном (yt_pot) и рабочим deno (yt_denofix) проходят первыми
     ["android_vr", "web_embedded", "tv_simply"],
     ["tv_simply", "mweb", "web_safari"],
     ["ios", "android", "tv", "web"],  # запасной набор для старых версий yt-dlp
@@ -751,8 +752,7 @@ def _resolve_sync(target: str) -> dict:
             result, bot = attempt(extra, label + "/" + (clients[0] if clients else "авто"))
             if result:
                 return finish(result)
-            if bot:
-                break  # остальные клиенты дадут тот же отказ — не тратим время
+            # бот-проверка у одного клиента не значит отказ у остальных (с PO-токеном web_safari проходит)
 
     # 2) Без куки — если ни один файл не помог.
     for clients in _YT_CLIENTS:
@@ -762,8 +762,6 @@ def _resolve_sync(target: str) -> dict:
         result, bot = attempt(extra, "без куки/" + (clients[0] if clients else "авто"))
         if result:
             return finish(result)
-        if bot:
-            break
 
     # 3) Принудительный IPv4: часть хостингов ходит по IPv6, а YouTube такие
     #    адреса массово метит как «бот» — IPv4 иногда проходит.
