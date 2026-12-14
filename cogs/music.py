@@ -3446,6 +3446,37 @@ class Music(commands.Cog):
     async def list_cmd(self, inter: disnake.ApplicationCommandInteraction):
         await self.show_library(inter)
 
+    @commands.slash_command(name="music_diag",
+                            description="Проверить, как бот разбирает ссылку YouTube (видно, что ответил YouTube)")
+    async def diag_cmd(self, inter: disnake.ApplicationCommandInteraction,
+                       ссылка: str = commands.param(description="Ссылка на YouTube-трек")):
+        await inter.response.defer(ephemeral=True)
+        global _LAST_TRIED, _LAST_SOURCE
+        _LAST_TRIED, _LAST_SOURCE = "", ""
+        link = ссылка.strip()
+        try:
+            import yt_dlp as _yd
+            ver = getattr(_yd.version, "__version__", "?")
+        except Exception:
+            ver = "?"
+        head = (f"куки: {_cookies_fingerprint()}\n"
+                f"yt-dlp: {ver} · прокси: {'есть' if (os.getenv('YT_PROXY') or '').strip() else 'нет'}"
+                f" · часы: {_clock_skew()}")
+        try:
+            track = await asyncio.to_thread(_resolve_sync, link)
+        except Exception as e:
+            text = (f"{head}\nпопытки: {_LAST_TRIED or '—'}\n"
+                    f"ответ: {str(e)[:300]}")
+            return await inter.followup.send(
+                embed=_err(self.bot, "НЕ РАЗОБРАЛ", text[:1900]), ephemeral=True)
+        stream = str(track.get("stream_url") or "")
+        text = (f"{head}\nсработало: {_LAST_SOURCE or '—'}\n"
+                f"попытки: {_LAST_TRIED or '—'}\n"
+                f"поток: {stream[:90]}…")
+        await inter.followup.send(
+            embed=_ok(self.bot, "РАЗОБРАЛ: " + str(track.get("title") or "")[:60], text[:1900]),
+            ephemeral=True)
+
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         # 🔔 человек зашёл в тот же канал, где сидит бот — короткий знак
