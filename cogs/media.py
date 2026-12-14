@@ -1,6 +1,7 @@
 """
 Медиа-анонсы: /media_send присылает в личные панель черновика (ссылка, что стримим, когда,
 галки упоминаний), а «Скинуть в группу» публикует анонс в канале медиа с фирменным баннером.
+Ссылка принимается на Twitch (twitch.tv/ник) и TikTok (tiktok.com/@ник).
 """
 import html
 import os
@@ -16,10 +17,19 @@ from utils.checks import is_admin, load_config, save_config
 from utils.embeds import base_embed
 
 TWITCH_COLOR = 0x9146FF
+TIKTOK_COLOR = 0xFE2C55
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
 TWITCH_URL_RE = re.compile(r"^(?:https?://)?(?:www\.|m\.)?twitch\.tv/(?P<login>[^\s/?#]+)", re.IGNORECASE)
+# tiktok.com/@ник (и /live, /video/... после него) и tiktok.com/t/XXXX
+TIKTOK_URL_RE = re.compile(
+    r"^(?:https?://)?(?:(?:www|m)\.)?tiktok\.com/(?:@(?P<login>[^\s/?#]+)|t/(?P<code>[^\s/?#]+))",
+    re.IGNORECASE)
+# Короткие ссылки из мобильной кнопки «Поделиться»: vm.tiktok.com/XXXX
+TIKTOK_SHORT_RE = re.compile(
+    r"^(?:https?://)?(?:(?:vm|vt)\.tiktok\.com/|(?:www\.)?tiktok\.com/t/)(?P<code>[^\s/?#]+)",
+    re.IGNORECASE)
 META_RE = re.compile(r'<meta\b[^>]*?(?:property|name)="([^"]+)"[^>]*?content="([^"]*)"', re.IGNORECASE)
 # «Название стрима | Streaming irl.» — «for N viewers» бывает не всегда
 LIVE_DESC_RE = re.compile(
@@ -43,6 +53,35 @@ def _can_post(member: disnake.Member) -> bool:
 def _login_of(url: str) -> Optional[str]:
     match = TWITCH_URL_RE.match((url or "").strip())
     return match.group("login") if match else None
+
+
+def _parse_link(url: str) -> Optional[Tuple[str, str, str]]:
+    """Разбирает ссылку: (платформа, логин, ссылка для кнопки) или None.
+
+    Понимает Twitch (twitch.tv/ник) и TikTok (tiktok.com/@ник). Для коротких
+    ссылок «Поделиться» (vm.tiktok.com/XXXX) ник неизвестен — его достанем
+    редиректом уже при публикации, а пока логин пустой.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    if not raw.lower().startswith(("http://", "https://")):
+        raw = "https://" + raw
+
+    if TIKTOK_SHORT_RE.match(raw):
+        return "tiktok", "", raw
+
+    match = TIKTOK_URL_RE.match(raw)
+    if match:
+        login = (match.group("login") or "").lstrip("@")
+        if login:
+            return "tiktok", login, f"https://www.tiktok.com/@{login}"
+        return "tiktok", "", raw
+
+    login = _login_of(raw)
+    if login:
+        return "twitch", login, f"https://twitch.tv/{login}"
+    return None
 
 
 def _ping_role_id() -> int:
@@ -107,7 +146,8 @@ class MediaDraftView(disnake.ui.View):
                        style=disnake.ButtonStyle.primary, row=0)
     async def f_url(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
         await inter.response.send_modal(DraftFieldModal(
-            self, "url", "Ссылка на канал", "Ссылка", "https://twitch.tv/kanald"))
+            self, "url", "Ссылка на канал", "Ссылка",
+            "https://twitch.tv/kanald или https://tiktok.com/@nick"))
 
     @disnake.ui.button(label="Что стримим", emoji="📹", custom_id="media:btn:note",
                        style=disnake.ButtonStyle.primary, row=0)
@@ -150,7 +190,7 @@ class MediaDraftView(disnake.ui.View):
 # ───────────────────────────── COG ─────────────────────────────
 
 class Media(commands.Cog):
-    """Анонсы Twitch-стримов: быстрый /media и панель-черновик /media_send."""
+    """Анонсы стримов Twitch и TikTok: быстрый /media и панель-черновик /media_send."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -221,7 +261,8 @@ class Media(commands.Cog):
         e = base_embed(self.E(":hz_youtube: Черновик анонса"),
                        draft["note"] or self.E(":hz_gradientarrowright: Нажми «Что стримим» и опиши, что будет на стриме."),
                        guild=guild)
-        e.color = disnake.Color(TWITCH_COLOR)
+        parsed = _parse_link(draft["url"])
+        e.color = disnake.Color(TIKTOK_COLOR if parsed and parsed[0] == "tiktok" else TWITCH_COLOR)
         e.add_field(name=self.E(":hz_link: Ссылка"), value=draft["url"] or self.E("пока нет"), inline=False)
         e.add_field(name=self.E(":hz_starblue: Когда"), value=draft["when"] or self.E("—"), inline=True)
         e.add_field(name=self.E(":hz_starids: Упоминания"), value=self._ping_line(draft), inline=True)
@@ -238,12 +279,22 @@ class Media(commands.Cog):
         return "\n".join(marks) or self.E("➖ никто")
 
     def live_embed(self, note: str, login: str, link: str, data: dict, when: str,
-                   author, guild) -> disnake.Embed:
+                   author, guild, platform: str = "twitch") -> disnake.Embed:
         """Карточка стрима: текст автора сверху, ниже — поля, в самом низу баннер."""
-        e = base_embed(self.E(":hz_animatedarrowred: СЕЙЧАС В ЭФИРЕ" if data["status"] == "live"
-                              else ":hz_youtube: Стрим на Twitch"), note[:900], guild=guild)
-        e.color = disnake.Color(TWITCH_COLOR)
-        e.add_field(name=self.E(":hz_link: Канал"), value=f"[**twitch.tv/{login}**]({link})", inline=False)
+        if platform == "tiktok":
+            title = self.E(":hz_animatedarrowred: СЕЙЧАС В ЭФИРЕ" if data["status"] == "live"
+                           else "🎵 Анонс TikTok")
+            channel = (f"[**tiktok.com/@{login}**]({link})" if login
+                       else f"[**TikTok**]({link})")
+            color = TIKTOK_COLOR
+        else:
+            title = self.E(":hz_animatedarrowred: СЕЙЧАС В ЭФИРЕ" if data["status"] == "live"
+                           else ":hz_youtube: Стрим на Twitch")
+            channel = f"[**twitch.tv/{login}**]({link})"
+            color = TWITCH_COLOR
+        e = base_embed(title, note[:900], guild=guild)
+        e.color = disnake.Color(color)
+        e.add_field(name=self.E(":hz_link: Канал"), value=channel, inline=False)
         if when:
             e.add_field(name=self.E(":hz_starblue: Когда"), value=when[:200], inline=True)
         if data["game"]:
@@ -259,6 +310,17 @@ class Media(commands.Cog):
         btn = disnake.ui.View(timeout=None)
         btn.add_item(disnake.ui.Button(style=disnake.ButtonStyle.url, label="🔴 Открыть на Twitch", url=link))
         return btn
+
+    @staticmethod
+    def tiktok_button(link: str) -> disnake.ui.View:
+        btn = disnake.ui.View(timeout=None)
+        btn.add_item(disnake.ui.Button(style=disnake.ButtonStyle.url, label="🎵 Открыть в TikTok", url=link))
+        return btn
+
+    @classmethod
+    def link_button(cls, platform: str, link: str) -> disnake.ui.View:
+        """Кнопка площадки: у TikTok своя подпись, у Twitch — прежняя."""
+        return cls.tiktok_button(link) if platform == "tiktok" else cls.twitch_button(link)
 
     # ───── публикация ─────
 
@@ -276,9 +338,12 @@ class Media(commands.Cog):
             users=False, replied_user=False)
 
     async def publish_draft(self, view: MediaDraftView, inter: disnake.MessageInteraction):
-        login = _login_of(view.draft["url"])
-        if login is None:
-            return await inter.followup.send("❌ Нужна ссылка вида `https://twitch.tv/kanald`.", ephemeral=True)
+        parsed = _parse_link(view.draft["url"])
+        if parsed is None:
+            return await inter.followup.send(
+                "❌ Нужна ссылка на Twitch (`https://twitch.tv/kanald`) или TikTok "
+                "(`https://tiktok.com/@nick`).", ephemeral=True)
+        platform, login, link = parsed
         if not view.draft["note"]:
             return await inter.followup.send("❌ Сначала заполни «Что стримим».", ephemeral=True)
         guild = view.guild()
@@ -286,15 +351,22 @@ class Media(commands.Cog):
         if target is None:
             return await inter.followup.send("❌ Канал для анонсов не настроен: `/media_channel`.", ephemeral=True)
 
-        link = f"https://twitch.tv/{login}"
-        data = await self._gather(link)
+        if platform == "tiktok":
+            # TikTok не отдаёт статус эфира без входа — карточку собираем по словам автора.
+            if not login:
+                login = await self._tiktok_login(link)
+                if login:
+                    link = f"https://www.tiktok.com/@{login}"
+            data = {"status": "offline", "title": "", "game": "", "viewers": None}
+        else:
+            data = await self._gather(link)
 
         emb = self.live_embed(view.draft["note"], login, link, data, view.draft["when"],
-                              inter.author, guild)
+                              inter.author, guild, platform)
         file = self._put_banner(emb)
 
         pings, allowed = self._pings(view.draft)
-        btn = self.twitch_button(link)
+        btn = self.link_button(platform, link)
         try:
             msg = await target.send(content=pings or None, embed=emb, view=btn, file=file,
                                     allowed_mentions=allowed)
@@ -303,7 +375,20 @@ class Media(commands.Cog):
 
         await inter.followup.send(f"✅ Анонс опубликован: {msg.jump_url}", ephemeral=True)
 
-    # ───── данные Twitch ─────
+    # ───── данные площадок ─────
+
+    async def _tiktok_login(self, url: str) -> str:
+        """Короткая ссылка «Поделиться» (vm.tiktok.com/…) ведёт на профиль — берём ник."""
+        timeout = aiohttp.ClientTimeout(total=8)
+        try:
+            async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
+                                             timeout=timeout) as session:
+                async with session.get(url, allow_redirects=True) as resp:
+                    final = str(resp.url)
+        except (aiohttp.ClientError, TimeoutError):
+            return ""
+        match = re.search(r"tiktok\.com/@([^\s/?#]+)", final, re.IGNORECASE)
+        return match.group(1) if match else ""
 
     async def _bytes(self, session: aiohttp.ClientSession, url: str) -> Optional[bytes]:
         if not url:
@@ -363,11 +448,11 @@ class Media(commands.Cog):
         await self.ensure_banner()
         await inter.followup.send("📺 Панель анонса — в личных сообщениях.", ephemeral=True)
 
-    @commands.slash_command(name="media", description="Быстро анонсировать стрим на Twitch")
+    @commands.slash_command(name="media", description="Быстро анонсировать стрим на Twitch или TikTok")
     async def media(
         self,
         inter: disnake.ApplicationCommandInteraction,
-        url: str = commands.Param(name="ссылка", description="Ссылка на канал, например https://twitch.tv/kanald"),
+        url: str = commands.Param(name="ссылка", description="Ссылка на канал: https://twitch.tv/kanald или https://tiktok.com/@nick"),
         note: str = commands.Param(name="о_чём", description="Подпись от себя", default=""),
     ):
         if not _can_post(inter.author):
@@ -375,10 +460,12 @@ class Media(commands.Cog):
                 "⛔ Анонсировать стримы могут только участники с ролью из `/media_role`.",
                 ephemeral=True,
             )
-        login = _login_of(url)
-        if login is None:
+        parsed = _parse_link(url)
+        if parsed is None:
             return await inter.response.send_message(
-                "❌ Нужна ссылка вида `https://twitch.tv/kanald`.", ephemeral=True)
+                "❌ Нужна ссылка на Twitch (`https://twitch.tv/kanald`) или TikTok "
+                "(`https://tiktok.com/@nick`).", ephemeral=True)
+        platform, login, link = parsed
         target = self._media_channel(inter.guild)
         if target is None:
             return await inter.response.send_message(
@@ -386,21 +473,27 @@ class Media(commands.Cog):
                 ephemeral=True,
             )
 
-        link = f"https://twitch.tv/{login}"
         await inter.response.defer(ephemeral=True)
-        data = await self._gather(link)
+        if platform == "tiktok":
+            if not login:
+                login = await self._tiktok_login(link)
+                if login:
+                    link = f"https://www.tiktok.com/@{login}"
+            data = {"status": "offline", "title": "", "game": "", "viewers": None}
+        else:
+            data = await self._gather(link)
 
-        emb = self.live_embed(note, login, link, data, "", inter.author, inter.guild)
+        emb = self.live_embed(note, login, link, data, "", inter.author, inter.guild, platform)
         file = self._put_banner(emb)
 
-        view = self.twitch_button(link)
+        view = self.link_button(platform, link)
         try:
             await target.send(embed=emb, view=view, file=file)
         except disnake.Forbidden:
             return await inter.followup.send(f"⛔ У бота нет прав писать в {target.mention}.", ephemeral=True)
 
         text = f"✅ Анонс опубликован в {target.mention}."
-        if data["status"] != "live":
+        if platform == "twitch" and data["status"] != "live":
             text += "\nℹ️ Twitch показывает канал офлайн."
         await inter.followup.send(text, ephemeral=True)
 
