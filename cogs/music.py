@@ -41,6 +41,9 @@ from utils.checks import get_text, is_admin, load_config
 from utils.embeds import bar, card, list_embed, note_embed, panel_embed
 from utils.jingle import Board as JingleBoard
 
+# Метка сборки: по ней в консоли хостинга сразу видно, доехал ли свежий music.py.
+MUSIC_BUILD = "2026-12-14 · куки вшиты в music.py"
+
 # Кулдаун на заказ музыки (секунд на одного пользователя)
 PLAY_COOLDOWN = 20
 # Сколько треков максимум может стоять в очереди
@@ -440,24 +443,33 @@ def _write_embedded_cookies() -> str:
         except Exception as e:
             _EMBEDDED_COOKIES_ERROR = f"нет константы и yt_cookies.py не читается ({type(e).__name__}: {e})"
             return ""
-    path = os.path.join(BASE_DIR, "yt_cookies.txt")
     try:
         raw = base64.b64decode(b64)
-        need = True
-        if os.path.exists(path):
+        # Сначала пробуем положить рядом с ботом (как раньше), а если папка только
+        # для чтения — во временную: yt-dlp всё равно читает по пути.
+        last_error = None
+        for folder in (BASE_DIR, tempfile.gettempdir()):
+            path = os.path.join(folder, "yt_cookies.txt")
             try:
-                with open(path, "rb") as f:
-                    need = f.read() != raw
-            except OSError:
                 need = True
-        if need:
-            with open(path, "wb") as f:
-                f.write(raw)
-        if not _has_login_in(path):
-            _EMBEDDED_COOKIES_ERROR = "в вшитых куки нет входа (нужен свежий экспорт)"
-            return ""
-        _EMBEDDED_COOKIES_ERROR = ""
-        return path
+                if os.path.exists(path):
+                    try:
+                        with open(path, "rb") as f:
+                            need = f.read() != raw
+                    except OSError:
+                        need = True
+                if need:
+                    with open(path, "wb") as f:
+                        f.write(raw)
+                if not _has_login_in(path):
+                    _EMBEDDED_COOKIES_ERROR = "в вшитых куки нет входа (нужен свежий экспорт)"
+                    return ""
+                _EMBEDDED_COOKIES_ERROR = ""
+                return path
+            except OSError as e:
+                last_error = e
+                continue
+        raise last_error or OSError("нет доступной папки для записи")
     except Exception as e:
         _EMBEDDED_COOKIES_ERROR = f"вшитые куки не записались ({type(e).__name__}: {e})"
         return ""
@@ -2044,6 +2056,7 @@ class Music(commands.Cog):
             if not files:
                 _log("медиатека пуста: положи mp3 во вкладку Files или кнопкой «Закинуть»")
             _log(f"ffmpeg: {_ffmpeg_exe() or 'НЕ НАЙДЕН'}")
+            _log(f"сборка music.py: {MUSIC_BUILD}")
             _log(_cookies_line())
 
     # ---------- библиотека ----------
