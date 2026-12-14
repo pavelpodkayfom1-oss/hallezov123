@@ -414,13 +414,24 @@ _EMBEDDED_COOKIES_ERROR = ""
 
 # Куки с хостинга (файл рядом с main.py, в git не попадает) — для возрастных треков
 def _has_login_in(path: str) -> bool:
-    """Есть ли в файле куки входа (SID/HSID/SAPISID/LOGIN_INFO)."""
+    """Есть ли в файле куки входа (SID/HSID/SAPISID/LOGIN_INFO).
+
+    yt-dlp при закрытии перезаписывает cookiefile и помечает HttpOnly-куки
+    префиксом `#HttpOnly_` — они всё ещё куки, просто с флагом. Раньше такие
+    строки пропускались как комментарии, и лог врал «вход: НЕТ».
+    """
+    names = set()
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            names = {line.split("\t")[5] for line in f
-                     if not line.startswith("#") and len(line.split("\t")) >= 7}
-    except OSError:
-        return False
+            for line in f:
+                line = line.rstrip("\r\n")
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.startswith("#") or not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 7:
+                    names.add(parts[5])
     except Exception:
         return False
     return {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names
@@ -520,27 +531,20 @@ def _is_yt(url: str) -> bool:
 
 
 def _cookies_fingerprint() -> str:
-    """Короткий отпечаток cookies.txt: видно, тот ли файл лежит на хосте.
+    """Короткий отпечаток файла куки: видно, тот ли файл лежит на хосте.
 
     Без него «куки: есть» ничего не говорит: файл может быть старым и мёртвым,
-    а выглядеть так же. Пишем размер, время изменения и жив ли вход (есть ли SID).
+    а выглядеть так же. Пишем имя, размер, время изменения и жив ли вход (есть ли SID).
     """
     try:
         st = os.stat(COOKIES_FILE)
     except OSError:
         return "нет файла"
-    has_login = "?"
-    try:
-        with open(COOKIES_FILE, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        names = {line.split("\t")[5] for line in text.splitlines()
-                 if not line.startswith("#") and len(line.split("\t")) >= 7}
-        has_login = "да" if {"SID", "HSID", "SAPISID", "LOGIN_INFO"} <= names else "НЕТ"
-    except Exception:
-        has_login = "?"
+    has_login = "да" if _has_login_in(COOKIES_FILE) else "НЕТ"
     import datetime
     when = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d.%m %H:%M")
-    return f"{st.st_size} Б, изменён {when}, вход: {has_login}"
+    name = os.path.basename(COOKIES_FILE)
+    return f"{name}: {st.st_size} Б, изменён {when}, вход: {has_login}"
 
 
 def _clock_skew() -> str:
@@ -649,9 +653,8 @@ def _yt_problem(raw: str) -> str:
 # очереди: сначала клиенты без PO-токена, потом резервные, в конце — дефолт yt-dlp.
 _YT_CLIENTS = (
     ["web_safari", "mweb"],  # с PO-токеном (yt_pot) и рабочим deno (yt_denofix) проходят первыми
-    ["android_vr", "web_embedded", "tv_simply"],
-    ["tv_simply", "mweb", "web_safari"],
-    ["ios", "android", "tv", "web"],  # запасной набор для старых версий yt-dlp
+    ["web_music", "tv_simply", "web_embedded"],  # музыкальный клиент — шанс для возрастных треков
+    ["ios", "android", "tv"],
     None,  # None = родные клиенты yt-dlp по умолчанию
 )
 
@@ -736,9 +739,29 @@ def _resolve_sync(target: str) -> dict:
         nonlocal last_err, last_source
         opts = dict(base)
         opts.update(extra)
+        # yt-dlp при закрытии сохраняет cookiejar обратно в cookiefile (и помечает
+        # HttpOnly-куки префиксом) — даём ему временную копию, оригинал не трогаем.
+        tmp_cookie = ""
+        if opts.get("cookiefile"):
+            try:
+                tmp = tempfile.NamedTemporaryFile(prefix="hzck_", suffix=".txt", delete=False)
+                tmp_cookie = tmp.name
+                with open(opts["cookiefile"], "rb") as src_f:
+                    tmp.write(src_f.read())
+                tmp.close()
+                opts["cookiefile"] = tmp_cookie
+            except OSError:
+                tmp_cookie = ""
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(target, download=False)
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(target, download=False)
+            finally:
+                if tmp_cookie:
+                    try:
+                        os.unlink(tmp_cookie)
+                    except OSError:
+                        pass
         except Exception as e:
             last_err = e
             low = str(e).lower()
@@ -774,12 +797,18 @@ def _resolve_sync(target: str) -> dict:
 
     def finish(track: dict) -> dict:
         global _LAST_TRIED, _LAST_SOURCE
-        _LAST_TRIED = " · ".join(tried[-10:]) or "—"
+        _LAST_TRIED = " · ".join(tried[-30:]) or "—"
         _LAST_SOURCE = last_source
         return track
 
     # 1) Куки: перебираем найденные файлы, начиная со свежих со входом.
+    #    «ты робот» — ответ про сессию/IP, а не про клиента: если первый набор
+    #    клиентов его получил, остальные наборы для этого же файла не гоняем
+    #    (иначе один неразбираемый трек висит десятки секунд). Исключение —
+    #    файл со входом: там пробуем второй (музыкальный) набор, он иногда проходит.
     for label, path in sources:
+        limit = 2 if _has_login_in(path) else 1
+        bots = 0
         for clients in _YT_CLIENTS:
             extra = {"cookiefile": path}
             if clients:
@@ -787,7 +816,10 @@ def _resolve_sync(target: str) -> dict:
             result, bot = attempt(extra, label + "/" + (clients[0] if clients else "авто"))
             if result:
                 return finish(result)
-            # бот-проверка у одного клиента не значит отказ у остальных (с PO-токеном web_safari проходит)
+            if bot:
+                bots += 1
+                if bots >= limit:
+                    break
 
     # 2) Без куки — если ни один файл не помог.
     for clients in _YT_CLIENTS:
@@ -797,6 +829,8 @@ def _resolve_sync(target: str) -> dict:
         result, bot = attempt(extra, "без куки/" + (clients[0] if clients else "авто"))
         if result:
             return finish(result)
+        if bot:
+            break
 
     # 3) Принудительный IPv4: часть хостингов ходит по IPv6, а YouTube такие
     #    адреса массово метит как «бот» — IPv4 иногда проходит.
@@ -811,7 +845,7 @@ def _resolve_sync(target: str) -> dict:
             if result:
                 return finish(result)
 
-    _LAST_TRIED = " · ".join(tried[-10:]) or "—"
+    _LAST_TRIED = " · ".join(tried[-30:]) or "—"
     _LAST_SOURCE = ""
     raise last_err or RuntimeError("не удалось разобрать трек")
 
