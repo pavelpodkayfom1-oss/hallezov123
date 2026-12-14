@@ -116,6 +116,7 @@ class MediaDraftView(disnake.ui.View):
 
     BRAND = {
         "media:btn:url": ("hz_link", "🔗"),
+        "media:btn:tiktok": ("", "🎵"),
         "media:btn:note": ("hz_youtube", "📹"),
         "media:btn:when": ("hz_starblue", "🕔"),
         "media:btn:all": ("hz_bluecrewmate", "📢"),
@@ -148,6 +149,13 @@ class MediaDraftView(disnake.ui.View):
         await inter.response.send_modal(DraftFieldModal(
             self, "url", "Ссылка на канал", "Ссылка",
             "https://twitch.tv/kanald или https://tiktok.com/@nick"))
+
+    @disnake.ui.button(label="TikTok", emoji="🎵", custom_id="media:btn:tiktok",
+                       style=disnake.ButtonStyle.secondary, row=1)
+    async def f_tiktok(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
+        """Отдельная кнопка, чтобы TikTok был виден сразу, а не «где-то в ссылке»."""
+        await inter.response.send_modal(DraftFieldModal(
+            self, "url", "Ссылка на TikTok", "Ссылка на профиль", "https://tiktok.com/@nick"))
 
     @disnake.ui.button(label="Что стримим", emoji="📹", custom_id="media:btn:note",
                        style=disnake.ButtonStyle.primary, row=0)
@@ -263,7 +271,8 @@ class Media(commands.Cog):
                        guild=guild)
         parsed = _parse_link(draft["url"])
         e.color = disnake.Color(TIKTOK_COLOR if parsed and parsed[0] == "tiktok" else TWITCH_COLOR)
-        e.add_field(name=self.E(":hz_link: Ссылка"), value=draft["url"] or self.E("пока нет"), inline=False)
+        e.add_field(name=self.E(":hz_link: Ссылка"),
+                    value=draft["url"] or self.E("пока нет — подойдёт Twitch или TikTok"), inline=False)
         e.add_field(name=self.E(":hz_starblue: Когда"), value=draft["when"] or self.E("—"), inline=True)
         e.add_field(name=self.E(":hz_starids: Упоминания"), value=self._ping_line(draft), inline=True)
         e.set_footer(text=self.E(":hz_info: «Скинуть в группу» опубликует это в канале медиа"))
