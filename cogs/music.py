@@ -403,6 +403,12 @@ def _ffmpeg_exe():
 # аудиопотока. Один запрос за раз + очистка памяти после него — иначе два поиска
 # подряд поднимают бота до лимита хостинга посреди эфира.
 YT_HOSTS = ("youtube.com", "youtu.be", "music.youtube.com")
+# Вшитые куки (base64 от Netscape cookies.txt со входом). Основной источник:
+# деплой иногда не забирает новые файлы вроде yt_cookies.py, а cogs/music.py
+# обновляется вместе с кодом, поэтому куки едут прямо внутри него.
+_EMBEDDED_COOKIES_B64 = "IyBOZXRzY2FwZSBIVFRQIENvb2tpZSBGaWxlCiMgaHR0cHM6Ly9jdXJsLmhheHguc2UvcmZjL2Nvb2tpZV9zcGVjLmh0bWwKIyBUaGlzIGlzIGEgZ2VuZXJhdGVkIGZpbGUhIERvIG5vdCBlZGl0LgoKLnlvdXR1YmUuY29tCVRSVUUJLwlGQUxTRQkxODMxNTc2MzM3CUhTSUQJQVBHVm8wbFBBbHN1VDZLQ2sKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4MzE1NzYzMzcJU1NJRAlBQk12bEVFYmhRN19GUE1iWQoueW91dHViZS5jb20JVFJVRQkvCUZBTFNFCTE4MzE1NzYzMzcJQVBJU0lECVBNVUVqcWVaM0ZSMEtqRzMvQUwwdkFkS0VUdjZSTGc4YWMKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4MzE1NzYzMzcJU0FQSVNJRAlCUVhYclJ4bkh1YjFwcFN0L0FOZzh2Q2NiaUR0NkVtU01sCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODMxNTc2MzM3CV9fU2VjdXJlLTFQQVBJU0lECUJRWFhyUnhuSHViMXBwU3QvQU5nOHZDY2JpRHQ2RW1TTWwKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4MzE1NzYzMzcJX19TZWN1cmUtM1BBUElTSUQJQlFYWHJSeG5IdWIxcHBTdC9BTmc4dkNjYmlEdDZFbVNNbAoueW91dHViZS5jb20JVFJVRQkvCVRSVUUJMTgzMTU3NjMzNwlMT0dJTl9JTkZPCUFGbW1GMnN3UlFJZ0tSMWdHMUV2d1hsSTY0ejI1Z0R1Ykl3MTZVTnB2TUxTS3E3REl0OUg4ZUVDSVFDdTJvYVZmWW5VZUFJVEhQc0NpN0x0WWRxV096TzBWRVJUUFdhMG9PclJqZzpRVVEzTWpObWVHMHdiVFJFVVhkWk9VeGxiVmd4YUZFNWRsRjFZbkZLVkV4cGRDMUlaRFY0ZVhSc2VrTXdPVzlaTlhCdWRFVnlWVWRSUkdkeGVsUkdSWGxLZG01bVR5MUdMUzFPVGxWVGFHSndlRFF6WlRFMVdEZEJaV1puUlY5WE5HWlpTRWRtTVVGRk1sUXlZa3hvY3pWU1pHUnZhV05DT0VGblpYSlhNM0pEVlcxQ1RFTkVValpoWlZrMlNVdGpTVUozUVVreGVFSlhUVkJIVVRaeVgwVm4KLnlvdXR1YmUuY29tCVRSVUUJLwlGQUxTRQkxODMxNTc2MzM4CVNJRAlnLmEwMDBGd2trZWdfT0o5MjZ6MXRqeTdNWHRWRjBnWjdLWV91OGJ4LWRjMnRiVkkwZS1MdzdqU3ZyTHFmczhLTi10TzA2Q1RxSnlnQUNnWUtBVVlTQVJJU0ZRSEdYMk1pVF84ZGF1OGFGSXFZX3ktMy03cVMzaG9WQVVGOHlLbzlUSS10c0xDQThCdFQzWEs2QUZqMTAwNzYKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4MzE1NzYzMzgJX19TZWN1cmUtMVBTSUQJZy5hMDAwRndra2VnX09KOTI2ejF0ank3TVh0VkYwZ1o3S1lfdThieC1kYzJ0YlZJMGUtTHc3R0JrNUVNZ1R5czZpMHVJN3RqdWZsQUFDZ1lLQVFVU0FSSVNGUUhHWDJNaXYxOTZmcHFpTmQ3WDFhby15cHo5R3hvVkFVRjh5S294d2FSMzZxbE5wbkxYWk5OMzdYd2QwMDc2Ci55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODMxNTc2MzM4CV9fU2VjdXJlLTNQU0lECWcuYTAwMEZ3a2tlZ19PSjkyNnoxdGp5N01YdFZGMGdaN0tZX3U4YngtZGMydGJWSTBlLUx3N0c5M1Y0Q0VCejBmcmM1WV9BdW1yX3dBQ2dZS0FjZ1NBUklTRlFIR1gyTWlfUFhqNHlIaWwwWjlJQV95SjJXYm5Sb1ZBVUY4eUtvdGlVc0NYYy1VaF85RVdmQ294TDdUMDA3NgoueW91dHViZS5jb20JVFJVRQkvCVRSVUUJMTgzMTU5NTk3NwlQUkVGCWY0PTQwMDAwMDAmZjY9NDAwMDAwMDAmdHo9QXNpYS5UYXNoa2VudCZmNz0xMDAmZjU9MzAwMDAKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4Mjg1NzE4MTMJX19TZWN1cmUtMVBTSURUUwlzaWR0cy1DallCSGU3OGdWcmpzWlE3djJaSDY0dndaVE4xaXdZWl96RG40QzNXNlF5bl9veWJ6dWwtTERiZXJMX0Y0b0JOcjByTDVNQWhfOGtRQUEKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE3OTcwMzY0MTMJX19TZWN1cmUtMVBTSURSVFMJc2lkdHMtQ2pZQkhlNzhnVnJqc1pRN3YyWkg2NHZ3WlROMWl3WVpfekRuNEMzVzZReW5fb3lienVsLUxEYmVyTF9GNG9CTnIwckw1TUFoXzhrUUFBCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODI4NTcxODEzCV9fU2VjdXJlLTNQU0lEVFMJc2lkdHMtQ2pZQkhlNzhnVnJqc1pRN3YyWkg2NHZ3WlROMWl3WVpfekRuNEMzVzZReW5fb3lienVsLUxEYmVyTF9GNG9CTnIwckw1TUFoXzhrUUFBCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxNzk3MDM2NDEzCV9fU2VjdXJlLTNQU0lEUlRTCXNpZHRzLUNqWUJIZTc4Z1ZyanNaUTd2MlpINjR2d1pUTjFpd1laX3pEbjRDM1c2UXluX295Ynp1bC1MRGJlckxfRjRvQk5yMHJMNU1BaF84a1FBQQoueW91dHViZS5jb20JVFJVRQkvCUZBTFNFCTE4Mjg1NzE4MTMJU0lEQ0MJQVBEX1NLRTEtSmVCc1J3ZDZuU1pUN0ZuMWZuMi1FUUtQUnJyS2M2MHh4dkNPZUdlb28zdmR3blFBY3cxUEw0ZnNMMXZ2MWpnCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODI4NTcxODEzCV9fU2VjdXJlLTFQU0lEQ0MJQVBEX1NLSGc1ZW4wbVY4Mk5FaFRKOXFkeE13cVYxN05yakNtaGtpRy02WkhRaUxqMnVHbWFMWnF0QzNIV050ZTRBb2QwMTljCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODI4NTcxODEzCV9fU2VjdXJlLTNQU0lEQ0MJQVBEX1NLSFQzcWFhNXVNWk8tRGZEQWZldFlMd0lPSXJIblNscm1fb1lzYlZHNmJWUF9uTk95dkdqWDBDQk96U1hONWR6cTRYCi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkwCVlTQwlIcW03SDFCUDQ5YwoueW91dHViZS5jb20JVFJVRQkvCVRSVUUJMTgxMjU2ODM1MwlWSVNJVE9SX0lORk8xX0xJVkUJcmVtdjRLN2c3c0EKLnlvdXR1YmUuY29tCVRSVUUJLwlUUlVFCTE4MTI1NjgzNTMJVklTSVRPUl9QUklWQUNZX01FVEFEQVRBCUNnSlZXaElFR2dBZ1F3JTNEJTNECi55b3V0dWJlLmNvbQlUUlVFCS8JVFJVRQkxODEyNTY4MjExCV9fU2VjdXJlLVlOSUQJQ3RvQkNBVVNqQUVCcmRwT0NXalFSYW1uYmI4ZmloSDQ2Q2JQOE45OHVMQXQ4Vm02STZHUnNUMmRmWjRZbUlQbnpjYldzN0FPSExvX3AxeUZlNGpnR3pHNm9LLWRSNjFPcmFKa21DRWF1YVdtck5FMnZ1b3RXcWlVVjc3VEdsRmtrX0tJRm1PZDVKWmNrZS1VRzVqWHVjc3U3RW5IQWloT0NSMmFxOVprWmtrbU5Bem5HcmVzRmlTcGx0aV9EeVUyOE1LUEtDZ0ZNa1VCeng4dzZqMmt3cHlxR1RJblBxc0g5R0tnYjllVVRvTC0tdzBoUXpTOTZjd3pRNGdXOWdTaXA2YnJ1QXJjNzN6ZmJHTlJhMWtEdmtXc212TmlESWpVcUFRMjhBYwoueW91dHViZS5jb20JVFJVRQkvCVRSVUUJMTgxMjU2ODIxMwlfX1NlY3VyZS1ST0xMT1VUX1RPS0VOCUNJYkM4cWVqNW9fb2FSRFBrTUtEaDh5WUF4aVBtN2lFaDh5WUF3JTNEJTNECg=="
+_EMBEDDED_COOKIES_ERROR = ""
+
 # Куки с хостинга (файл рядом с main.py, в git не попадает) — для возрастных треков
 def _has_login_in(path: str) -> bool:
     """Есть ли в файле куки входа (SID/HSID/SAPISID/LOGIN_INFO)."""
@@ -418,25 +424,42 @@ def _has_login_in(path: str) -> bool:
 
 
 def _write_embedded_cookies() -> str:
-    """Куки, вшитые в репозиторий (yt_cookies.py).
+    """Куки, вшитые в сам cogs/music.py (запасной вариант — yt_cookies.py).
 
     Нужны, когда на хостинге нет файла с куки входа: залить файл руками
-    получается не у всех, а деплой иногда не забирает cookies.txt.
+    получается не у всех, а деплой иногда не забирает новые файлы. Причину
+    неудачи пишем в _EMBEDDED_COOKIES_ERROR — она попадает в лог.
     """
-    try:
-        import base64
+    global _EMBEDDED_COOKIES_ERROR
+    import base64
 
-        from yt_cookies import COOKIES_B64
-    except Exception:
-        return ""
+    b64 = _EMBEDDED_COOKIES_B64
+    if not b64:
+        try:
+            from yt_cookies import COOKIES_B64 as b64
+        except Exception as e:
+            _EMBEDDED_COOKIES_ERROR = f"нет константы и yt_cookies.py не читается ({type(e).__name__}: {e})"
+            return ""
     path = os.path.join(BASE_DIR, "yt_cookies.txt")
     try:
-        raw = base64.b64decode(COOKIES_B64)
-        if not os.path.exists(path) or os.path.getsize(path) != len(raw):
+        raw = base64.b64decode(b64)
+        need = True
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    need = f.read() != raw
+            except OSError:
+                need = True
+        if need:
             with open(path, "wb") as f:
                 f.write(raw)
+        if not _has_login_in(path):
+            _EMBEDDED_COOKIES_ERROR = "в вшитых куки нет входа (нужен свежий экспорт)"
+            return ""
+        _EMBEDDED_COOKIES_ERROR = ""
         return path
-    except Exception:
+    except Exception as e:
+        _EMBEDDED_COOKIES_ERROR = f"вшитые куки не записались ({type(e).__name__}: {e})"
         return ""
 
 
@@ -562,9 +585,9 @@ def _cookies_line() -> str:
         return (f"cookies: НЕТ — файла {COOKIES_FILE} нет, YouTube будет отвечать "
                 "«Sign in to confirm you're not a bot». Положи cookies.txt во вкладку Files")
     if not _cookies_have_login():
-        return (f"cookies: файл есть ({_cookies_fingerprint()}), но это куки БЕЗ ВХОДА — "
-                "экспорт из окна, где не был залогинен YouTube. Нужен экспорт из "
-                "залогиненного аккаунта (Get cookies.txt LOCALLY)")
+        emb = "есть" if not _EMBEDDED_COOKIES_ERROR else f"НЕТ — {_EMBEDDED_COOKIES_ERROR}"
+        return (f"cookies: файл есть ({_cookies_fingerprint()}), но это куки БЕЗ ВХОДА. "
+                f"Вшитые куки: {emb}")
     days = (time.time() - os.path.getmtime(COOKIES_FILE)) / 86400
     return f"cookies: есть — {COOKIES_FILE}, файлу {days:.0f} дн., вход подтверждён"
 
@@ -799,7 +822,8 @@ async def _resolve_youtube(target: str) -> dict:
                 _yv = getattr(_yd.version, "__version__", "?")
             except Exception:
                 _yv = "?"
-            _log(f"разбор не удался (yt-dlp {_yv}, куки: {_cookies_fingerprint()}, "
+            _emb = "" if not _EMBEDDED_COOKIES_ERROR else f", вшитые: {_EMBEDDED_COOKIES_ERROR}"
+            _log(f"разбор не удался (yt-dlp {_yv}, куки: {_cookies_fingerprint()}{_emb}, "
                  f"прокси: {'есть' if (os.getenv('YT_PROXY') or '').strip() else 'нет'}, "
                  f"часы: {_clock_skew()}"
                  f"{' | ' + _LAST_TRIED if _LAST_TRIED else ''}): {raw[:180]}")
