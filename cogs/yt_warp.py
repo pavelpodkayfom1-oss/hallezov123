@@ -321,6 +321,12 @@ def _watch(binary: str, extra: list) -> None:
 
 
 def setup(bot) -> None:
+    # Проверено на этом хостинге: WireGuard не поднимается вообще (Wireproxy и
+    # warp-plus падают на одном и том же «Unable to update bind»), поэтому по
+    # умолчанию WARP выключен и не тратит время при старте. Включить, если
+    # хостинг сменится: YT_WARP=1 в переменных.
+    if not (os.getenv("YT_WARP") or "").strip():
+        return
     try:
         threading.Thread(target=_run, name="yt_warp", daemon=True).start()
     except Exception as e:
