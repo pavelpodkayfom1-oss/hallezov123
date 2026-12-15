@@ -337,7 +337,8 @@ def _ffmpeg_caps() -> set:
                     [exe, "-hide_banner", "-h", "protocol=https"],
                     capture_output=True, text=True, errors="replace", timeout=20,
                 ).stdout or ""
-                for opt in ("reconnect", "reconnect_streamed", "reconnect_delay_max"):
+                for opt in ("reconnect", "reconnect_streamed", "reconnect_delay_max",
+                            "http_proxy"):
                     if f"-{opt} " in out or f"-{opt}\n" in out:
                         _CAPS.add(opt)
             except Exception:
@@ -370,6 +371,11 @@ def _before_options(source: str, at: int = 0):
             net.append("-reconnect_streamed 1")
         if "reconnect_delay_max" in caps:
             net.append("-reconnect_delay_max 5")
+        # Ссылка на звук привязана к IP: если yt-dlp ходил через прокси, ffmpeg
+        # обязан идти тем же путём, иначе YouTube отдаёт 403 на первые же байты.
+        proxy = (os.getenv("YT_PROXY") or "").strip()
+        if proxy.startswith("http") and "http_proxy" in caps:
+            net.append(f'-http_proxy "{proxy}"')
         if net:
             parts.append(" ".join(net))
     return " ".join(parts) or None
