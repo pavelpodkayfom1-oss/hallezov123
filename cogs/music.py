@@ -732,7 +732,7 @@ def _yt_id(target: str) -> str:
 # Прослойка на случай, когда IP хостинга у YouTube в бане: Invidious скачивает
 # трек со своего адреса и отдаёт нам готовый звук (у него в ссылке local=true).
 # Список инстансов обновляем раз в час; те, что не ответили, полчаса не трогаем.
-_INV = {"list": [], "ts": 0.0, "good": [], "bad": {}}
+_INV = {"list": [], "ts": 0.0, "good": [], "bad": {}, "dead_until": 0.0}
 _INV_STATIC = ["https://yt.chocolatemoo53.com", "https://inv.nadeko.net",
                "https://invidious.nerdvpn.de", "https://iv.melmac.space",
                "https://invidious.jing.rocks", "https://inv.us.projectsegfau.lt"]
@@ -806,14 +806,20 @@ def _resolve_via_invidious(target: str, tried: list):
     vid = _yt_id(target)
     if not vid:
         return None
+    # Все инстансы уже отказали недавно — не тратим время на них снова.
+    if _INV["dead_until"] > time.time():
+        return None
+    started = time.time()
     for host in _invidious_hosts():
+        if time.time() - started > 18:
+            break
         tag = "invidious/" + (urlparse(host).hostname or host)
         try:
             url = (f"{host}/api/v1/videos/{vid}"
                    "?fields=title,lengthSeconds,videoThumbnails,adaptiveFormats"
                    "&local=true")  # local=true — звук пойдёт через сам инстанс
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=12) as r:
+            with urllib.request.urlopen(req, timeout=8) as r:
                 data = json.loads(r.read(500000).decode("utf-8", "replace"))
         except Exception as e:
             tried.append(tag + "/" + type(e).__name__)
@@ -833,7 +839,7 @@ def _resolve_via_invidious(target: str, tried: list):
             stream += ("&" if "?" in stream else "?") + "local=true"
         # Инстанс мог проигнорировать local: тогда адрес ведёт прямо на googlevideo
         # и привязан к его IP. Такой поток проверяем, прежде чем отдавать боту.
-        if not _stream_reachable(stream):
+        if not _stream_reachable(stream, 5):
             tried.append(tag + "/поток не идёт")
             _INV["bad"][host] = time.time() + 1800
             continue
@@ -856,6 +862,8 @@ def _resolve_via_invidious(target: str, tried: list):
             "ts": time.time(),
             "source": tag,
         }
+    # Ни один инстанс не ответил: 10 минут не дёргаем их заново.
+    _INV["dead_until"] = time.time() + 600
     return None
 
 
