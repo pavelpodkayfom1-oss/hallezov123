@@ -623,6 +623,8 @@ def _yt_problem(raw: str) -> str:
         if os.path.exists(COOKIES_FILE):
             return ("YouTube не пускает запросы с этого сервера: IP хостинга помечен как "
                     "робот, и даже вход по куки не помогает.\n\n"
+                    "Бот уже пробовал обходной путь (Invidious) — он тоже не ответил. "
+                    "Смотри `/music_diag`: там видно, кто именно отказал.\n\n"
                     "Что работает: включить трек из **библиотеки семьи** (там YouTube не "
                     "нужен) или поставить прокси — `YT_PROXY=...` в `.env`, тогда бот пойдёт "
                     "с обычного IP.")
@@ -703,6 +705,155 @@ def _cookie_sources() -> list:
         out.append(("куки-без-входа", path))
         seen.add(os.path.abspath(path))
     return out
+
+
+def _yt_id(target: str) -> str:
+    """ID видео из любой ссылки YouTube: watch?v=, youtu.be, shorts, live, embed."""
+    try:
+        u = urlparse(target)
+    except Exception:
+        return ""
+    host = (u.hostname or "").lower()
+    if host.endswith("youtu.be"):
+        return (u.path or "").strip("/").split("/")[0]
+    if "youtube" not in host:
+        return ""
+    from urllib.parse import parse_qs
+
+    vid = (parse_qs(u.query).get("v") or [""])[0]
+    if vid:
+        return vid
+    parts = [p for p in (u.path or "").split("/") if p]
+    if len(parts) > 1 and parts[0] in ("shorts", "embed", "live", "v"):
+        return parts[1]
+    return ""
+
+
+# Прослойка на случай, когда IP хостинга у YouTube в бане: Invidious скачивает
+# трек со своего адреса и отдаёт нам готовый звук (у него в ссылке local=true).
+# Список инстансов обновляем раз в час; те, что не ответили, полчаса не трогаем.
+_INV = {"list": [], "ts": 0.0, "good": [], "bad": {}}
+# Когда YouTube ответил «ты робот», следующие 15 минут сначала идём к Invidious:
+# иначе каждый трек снова тратит полминуты на заведомо провальные попытки.
+_YT_BAN = {"until": 0.0}
+
+
+def _invidious_hosts() -> list:
+    env = (os.getenv("YT_ALT_INVIDIOUS") or "").strip()
+    hosts = [h.strip().rstrip("/") for h in env.split(",") if h.strip()]
+    hosts += _INV["good"]
+    if time.time() - _INV["ts"] > 3600:
+        _INV["ts"] = time.time()
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                "https://api.invidious.io/instances.json?sort_by=health",
+                headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read(300000).decode("utf-8", "replace"))
+            fresh = []
+            for _name, info in data:
+                try:
+                    if info.get("type") != "https" or not info.get("api"):
+                        continue
+                    if ((info.get("monitor") or {}).get("uptime") or 0) < 80:
+                        continue
+                    uri = (info.get("uri") or "").rstrip("/")
+                    if uri:
+                        fresh.append(uri)
+                except Exception:
+                    continue
+            _INV["list"] = fresh[:8]
+        except Exception:
+            pass
+    hosts += _INV["list"] or ["https://inv.nadeko.net", "https://invidious.nerdvpn.de",
+                              "https://iv.melmac.space", "https://invidious.jing.rocks"]
+    now = time.time()
+    out, seen = [], set()
+    for h in hosts:
+        if h in seen or _INV["bad"].get(h, 0) > now:
+            continue
+        seen.add(h)
+        out.append(h)
+    return out[:8]
+
+
+def _stream_reachable(url: str, timeout: int = 6) -> bool:
+    """Быстрая проверка: по адресу реально идёт звук (первые 2 КБ)."""
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                               "Range": "bytes=0-2047"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status in (200, 206) and len(r.read(2048)) > 500
+    except Exception:
+        return False
+
+
+def _resolve_via_invidious(target: str, tried: list):
+    """Трек через Invidious — когда YouTube не пускает сам хостинг.
+
+    Возвращает тот же словарь, что и разбор через yt-dlp, либо None.
+    Все попытки пишет в tried: они попадают в /music_diag и в лог.
+    """
+    import urllib.request
+
+    vid = _yt_id(target)
+    if not vid:
+        return None
+    for host in _invidious_hosts():
+        tag = "invidious/" + (urlparse(host).hostname or host)
+        try:
+            url = (f"{host}/api/v1/videos/{vid}"
+                   "?fields=title,lengthSeconds,videoThumbnails,adaptiveFormats"
+                   "&local=true")  # local=true — звук пойдёт через сам инстанс
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                data = json.loads(r.read(500000).decode("utf-8", "replace"))
+        except Exception as e:
+            tried.append(tag + "/" + type(e).__name__)
+            _INV["bad"][host] = time.time() + 1800
+            continue
+        fmts = [f for f in (data.get("adaptiveFormats") or [])
+                if str(f.get("type") or "").startswith("audio/") and f.get("url")]
+        if not fmts:
+            tried.append(tag + "/нет аудио")
+            _INV["bad"][host] = time.time() + 1800
+            continue
+        fmts.sort(key=lambda f: 0 if f.get("itag") in (140, 251) else 1)
+        stream = fmts[0]["url"]
+        if stream.startswith("/"):
+            stream = host + stream
+        if "local=true" not in stream:
+            stream += ("&" if "?" in stream else "?") + "local=true"
+        # Инстанс мог проигнорировать local: тогда адрес ведёт прямо на googlevideo
+        # и привязан к его IP. Такой поток проверяем, прежде чем отдавать боту.
+        if not _stream_reachable(stream):
+            tried.append(tag + "/поток не идёт")
+            _INV["bad"][host] = time.time() + 1800
+            continue
+        thumb = None
+        for t in (data.get("videoThumbnails") or []):
+            if t.get("url"):
+                thumb = t["url"]
+                if thumb.startswith("/"):
+                    thumb = host + thumb
+                break
+        tried.append(tag + "/ok")
+        _INV["good"] = [host] + [h for h in _INV["good"] if h != host][:3]
+        _log(f"источник: {tag} — обход бана по IP")
+        return {
+            "title": (data.get("title") or target)[:120],
+            "stream_url": stream,
+            "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+            "duration": data.get("lengthSeconds"),
+            "thumbnail": thumb,
+            "ts": time.time(),
+            "source": tag,
+        }
+    return None
 
 
 def _resolve_sync(target: str) -> dict:
@@ -798,8 +949,14 @@ def _resolve_sync(target: str) -> dict:
     def finish(track: dict) -> dict:
         global _LAST_TRIED, _LAST_SOURCE
         _LAST_TRIED = " · ".join(tried[-30:]) or "—"
-        _LAST_SOURCE = last_source
+        _LAST_SOURCE = track.pop("source", "") or last_source
         return track
+
+    # 0) Если YouTube недавно сказал «ты робот» — сначала прослойка, она быстрее.
+    if _YT_BAN["until"] > time.time() and _yt_id(target):
+        alt = _resolve_via_invidious(target, tried)
+        if alt:
+            return finish(alt)
 
     # 1) Куки: перебираем найденные файлы, начиная со свежих со входом.
     #    «ты робот» — ответ про сессию/IP, а не про клиента: если первый набор
@@ -844,6 +1001,15 @@ def _resolve_sync(target: str) -> dict:
             result, _bot = attempt(extra, label + "/ipv4")
             if result:
                 return finish(result)
+
+    # 4) Обход бана по IP: просим трек у Invidious — он качает со своего адреса,
+    #    а нам отдаёт готовый поток. Работает и без куки, и без прокси.
+    if last_err is not None and ("not a bot" in str(last_err).lower()
+                                 or "sign in" in str(last_err).lower()):
+        _YT_BAN["until"] = time.time() + 900
+    alt = _resolve_via_invidious(target, tried)
+    if alt:
+        return finish(alt)
 
     _LAST_TRIED = " · ".join(tried[-30:]) or "—"
     _LAST_SOURCE = ""
