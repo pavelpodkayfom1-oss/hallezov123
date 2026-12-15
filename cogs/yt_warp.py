@@ -1,256 +1,327 @@
-"""Бесплатный прокси для YouTube через Cloudflare WARP (без root, без платных прокси).
+"""Бесплатный прокси для YouTube через Cloudflare WARP (warp-plus, без root).
 
-YouTube банит IP хостингов, поэтому запросы к нему идут через WARP: другой IP, обычно
-не помеченный как робот. Как это устроено:
+Зачем: YouTube помечает IP хостинга как робота, и музыка не играет. WARP даёт
+другой адрес, обычно не помеченный.
 
-1. Скачиваем с GitHub два маленьких бинарника: wgcf (регистрирует бесплатный WARP-ключ)
-   и wireproxy (поднимает локальный прокси поверх WireGuard, прав root не нужно).
-2. Регистрируемся один раз, ключ лежит в папке .warp рядом с main.py.
-3. Запускаем wireproxy: SOCKS5 на 127.0.0.1:40000 и HTTP на 127.0.0.1:40001.
-4. Ставим YT_PROXY=socks5h://127.0.0.1:40000: бот сам читает его и ведёт yt-dlp через WARP.
-5. Ссылка на звук у YouTube привязана к IP, поэтому ffmpeg тоже должен ходить через
-   прокси. Для адресов googlevideo.com добавляем ему -http_proxy.
+Как устроено (всё в пользовательском режиме, root не нужен):
+1. С GitHub скачивается один бинарник `warp-plus` (WireGuard внутри процесса,
+   без /dev/net/tun — прошлый wireproxy падал именно на нём).
+2. Бинарник регистрирует бесплатный WARP-ключ и поднимает SOCKS5 на 127.0.0.1:40000.
+3. Рядом поднимается маленький HTTP-мост 127.0.0.1:40001 → SOCKS5: ffmpeg не
+   умеет SOCKS, а HTTP-прокси умеет, и через него идут уже и звук, и обложки.
+4. YT_PROXY=http://127.0.0.1:40001 — music.py читает его сам, отдельно ничего
+   прописывать не надо.
 
-Если YT_PROXY уже задан в .env, ког ничего не трогает.
-Положи файл в cogs/yt_warp.py и перезапусти бота. Нужен Linux и доступ хостинга
-к github.com и cloudflareclient.com. Папку .warp в git не добавляй.
+Если WARP не поднялся, бот работает как раньше: просто без прокси.
 """
 from __future__ import annotations
 
 import atexit
-import io
-import json
 import os
 import platform
+import select
+import shutil
 import socket
-import stat
 import subprocess
-import sys
-import tarfile
 import threading
 import time
 import urllib.request
+import zipfile
+from urllib.parse import urlparse
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WARP_DIR = os.path.join(BASE_DIR, ".warp")
 SOCKS_PORT = 40000
 HTTP_PORT = 40001
-
-REPOS = {
-    "wgcf": ["ViRb3/wgcf"],
-    # у wireproxy репозиторий переезжал, пробуем по очереди
-    "wireproxy": ["windtf/wireproxy", "pufferffish/wireproxy", "whyvl/wireproxy"],
-}
-_SKIP_EXT = (".sha256", ".sha1", ".md5", ".txt", ".sig", ".pem", ".sbom", ".json", ".md")
-
-_proc = None
+VERSION = "v1.2.6"
+DELAY = 20
+UA = "Mozilla/5.0 (X11; Linux x86_64)"
 
 
 def _log(text: str) -> None:
-    print(f"🌐 yt_warp: {text}", flush=True)
+    print(f"\U0001F310 yt_warp: {text}", flush=True)
 
 
-def _arch() -> str:
-    m = platform.machine().lower()
-    if m in ("x86_64", "amd64"):
-        return "amd64"
-    if m in ("aarch64", "arm64"):
-        return "arm64"
-    return ""
+def _asset_name() -> str:
+    machine = (platform.machine() or "").lower()
+    system = (platform.system() or "").lower()
+    if system == "windows":
+        plat = "windows-amd64" if machine in ("amd64", "x86_64") else "windows-arm64"
+    else:
+        plat = {"aarch64": "linux-arm64", "armv7l": "linux-arm7"}.get(machine,
+                                                                     "linux-amd64")
+    return f"warp-plus_{plat}"
 
 
-def _port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1.5):
-            return True
-    except OSError:
-        return False
-
-
-def _http_get(url: str, timeout: int = 40) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (yt_warp)"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
-
-
-def _pick_asset(assets: list, arch: str) -> str:
-    """Ссылка на нужный бинарник из списка файлов релиза."""
-    tokens = ("amd64", "x86_64") if arch == "amd64" else ("arm64", "aarch64")
-    best = ""
-    for a in assets:
-        name = (a.get("name") or "").lower()
-        if "linux" not in name or name.endswith(_SKIP_EXT):
-            continue
-        if any(t in name for t in tokens):
-            best = a.get("browser_download_url") or ""
-            if best:
-                return best
-    return best
-
-
-def _extract_binary(data: bytes, url: str, tool: str) -> bytes:
-    """Из tar.gz достаёт сам бинарник, иначе файл и есть бинарник."""
-    if url.lower().endswith((".tar.gz", ".tgz")):
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-            for member in tar.getmembers():
-                base = os.path.basename(member.name).lower()
-                if member.isfile() and base.startswith(tool):
-                    f = tar.extractfile(member)
-                    if f:
-                        return f.read()
-        raise RuntimeError(f"в архиве нет {tool}")
-    return data
-
-
-def _fetch_tool(tool: str, arch: str) -> str:
-    path = os.path.join(WARP_DIR, tool)
-    if os.path.isfile(path) and os.access(path, os.X_OK):
+def _ensure_binary() -> str:
+    """Скачивает warp-plus при первом запуске (в git не кладём — 20 МБ)."""
+    path = os.path.join(WARP_DIR, "warp-plus")
+    if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
         return path
-    last = None
-    for repo in REPOS[tool]:
-        try:
-            api = f"https://api.github.com/repos/{repo}/releases/latest"
-            rel = json.loads(_http_get(api).decode("utf-8", "replace"))
-            url = _pick_asset(rel.get("assets") or [], arch)
-            if not url:
-                last = RuntimeError(f"{repo}: нет файла под linux/{arch}")
-                continue
-            _log(f"качаю {tool} ({repo} {rel.get('tag_name', '')})…")
-            blob = _extract_binary(_http_get(url, timeout=120), url, tool)
-            with open(path, "wb") as f:
-                f.write(blob)
-            os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            return path
-        except Exception as e:  # пробуем следующий репозиторий
-            last = e
-    raise RuntimeError(f"не удалось скачать {tool}: {last}")
+    os.makedirs(WARP_DIR, exist_ok=True)
+    asset = _asset_name()
+    url = (f"https://github.com/bepass-org/warp-plus/releases/download/"
+           f"{VERSION}/{asset}.zip")
+    _log(f"скачиваю {asset}…")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    tmp = os.path.join(WARP_DIR, "wp.zip")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    with zipfile.ZipFile(tmp) as z:
+        member = next(n for n in z.namelist() if n.endswith(("warp-plus",
+                                                             "warp-plus.exe")))
+        with z.open(member) as src, open(path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    os.chmod(path, 0o755)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    _log(f"бинарник готов: {os.path.getsize(path) // 1024} КБ")
+    return path
 
 
-def _ensure_profile(wgcf: str) -> str:
-    profile = os.path.join(WARP_DIR, "wgcf-profile.conf")
-    if os.path.isfile(profile):
-        return profile
-    if not os.path.isfile(os.path.join(WARP_DIR, "wgcf-account.toml")):
-        _log("регистрирую бесплатный WARP-ключ…")
-        r = subprocess.run([wgcf, "register", "--accept-tos"], cwd=WARP_DIR,
-                           capture_output=True, text=True, timeout=90)
-        if r.returncode != 0:
-            raise RuntimeError(f"wgcf register: {(r.stderr or r.stdout).strip()[-200:]}")
-    r = subprocess.run([wgcf, "generate"], cwd=WARP_DIR,
-                       capture_output=True, text=True, timeout=60)
-    if r.returncode != 0 or not os.path.isfile(profile):
-        raise RuntimeError(f"wgcf generate: {(r.stderr or r.stdout).strip()[-200:]}")
-    return profile
+# ---------- маленький HTTP-прокси поверх SOCKS5 ----------
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("socks: поток закрыт")
+        buf += chunk
+    return buf
 
 
-def _build_config(profile_text: str) -> str:
-    text = profile_text.rstrip() + "\n"
-    return (f"{text}\n[Socks5]\nBindAddress = 127.0.0.1:{SOCKS_PORT}\n"
-            f"\n[http]\nBindAddress = 127.0.0.1:{HTTP_PORT}\n")
+def _socks5_connect(host: str, port: int, timeout: float = 20) -> socket.socket:
+    sock = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=timeout)
+    sock.sendall(b"\x05\x01\x00")
+    if _recv_exact(sock, 2) != b"\x05\x00":
+        raise OSError("socks: метод не принят")
+    name = host.encode("idna")
+    sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+                 + port.to_bytes(2, "big"))
+    head = _recv_exact(sock, 4)
+    if head[1] != 0:
+        raise OSError(f"socks: отказ {head[1]}")
+    atyp = head[3]
+    if atyp == 1:
+        _recv_exact(sock, 6)
+    elif atyp == 4:
+        _recv_exact(sock, 18)
+    else:
+        _recv_exact(sock, _recv_exact(sock, 1)[0] + 2)
+    return sock
 
 
-def _start_wireproxy(wireproxy: str, profile: str) -> None:
-    global _proc
-    conf = os.path.join(WARP_DIR, "wireproxy.conf")
-    with open(profile, "r", encoding="utf-8") as f:
-        cfg = _build_config(f.read())
-    with open(conf, "w", encoding="utf-8") as f:
-        f.write(cfg)
-    log = open(os.path.join(WARP_DIR, "wireproxy.log"), "ab")
-    _proc = subprocess.Popen([wireproxy, "-c", conf], cwd=WARP_DIR,
-                             stdout=log, stderr=log, stdin=subprocess.DEVNULL)
-    atexit.register(_stop)
-    for _ in range(30):
-        if _port_open(SOCKS_PORT):
+def _pipe(client: socket.socket, upstream: socket.socket) -> None:
+    socks = [client, upstream]
+    while True:
+        ready, _, _ = select.select(socks, [], [], 60)
+        if not ready:
+            continue
+        for src in ready:
+            data = src.recv(65536)
+            if not data:
+                return
+            (upstream if src is client else client).sendall(data)
+
+
+def _serve_one(client: socket.socket) -> None:
+    try:
+        client.settimeout(20)
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = client.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n")[0].decode("latin-1")
+        parts = first.split()
+        if len(parts) < 2:
             return
-        if _proc.poll() is not None:
+        method, target = parts[0], parts[1]
+        if method.upper() == "CONNECT":
+            host, _, port = target.rpartition(":")
+            upstream = _socks5_connect(host.strip("[]"), int(port or 443))
+            client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            if rest:
+                upstream.sendall(rest)
+        else:  # обычный http:// через абсолютный адрес
+            u = urlparse(target)
+            if not u.hostname:
+                return
+            upstream = _socks5_connect(u.hostname, u.port or 80)
+            path = (u.path or "/") + (("?" + u.query) if u.query else "")
+            lines = [f"{method} {path} HTTP/1.1"]
+            lines += [h.decode("latin-1") for h in head.split(b"\r\n")[1:]]
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + rest)
+        client.settimeout(None)
+        _pipe(client, upstream)
+    except Exception:
+        pass
+    finally:
+        for s in (client,):
             try:
-                with open(os.path.join(WARP_DIR, "wireproxy.log"), "rb") as lf:
-                    tail = lf.read()[-500:].decode("utf-8", "replace").strip()
-            except Exception:
-                tail = ""
-            raise RuntimeError(f"wireproxy сразу завершился (код {_proc.returncode}): {tail}")
-        time.sleep(0.5)
-    raise RuntimeError("wireproxy не открыл порт за 15 секунд")
+                s.close()
+            except OSError:
+                pass
+
+
+def _start_http_bridge() -> None:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", HTTP_PORT))
+    srv.listen(64)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=_serve_one, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=loop, name="warp_http", daemon=True).start()
+    _log(f"HTTP-мост готов: 127.0.0.1:{HTTP_PORT}")
+
+
+# ---------- сам WARP ----------
+
+_PROC = None
+_LOCK = threading.Lock()
 
 
 def _stop() -> None:
-    try:
-        if _proc and _proc.poll() is None:
-            _proc.terminate()
-    except Exception:
-        pass
-
-
-def _check_warp() -> str:
-    """Что видит Cloudflare: warp=on значит, что трафик действительно идёт через WARP."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"https": f"http://127.0.0.1:{HTTP_PORT}", "http": f"http://127.0.0.1:{HTTP_PORT}"}))
-    with opener.open("https://www.cloudflare.com/cdn-cgi/trace", timeout=20) as r:
-        body = r.read().decode("utf-8", "replace")
-    info = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
-    return f"warp={info.get('warp', '?')}, ip={info.get('ip', '?')}"
-
-
-def _patch_ffmpeg(music) -> None:
-    """Ссылка YouTube привязана к IP, откуда её получили. ffmpeg идёт тем же путём."""
-    if getattr(music, "_WARP_FFMPEG_PATCHED", False):
-        return
-    original = music._before_options
-
-    def _with_proxy(source, at=0):
-        base = original(source, at)
-        if "googlevideo.com" in str(source):
-            extra = f"-http_proxy http://127.0.0.1:{HTTP_PORT}"
-            return f"{base} {extra}" if base else extra
-        return base
-
-    music._before_options = _with_proxy
-    music._WARP_FFMPEG_PATCHED = True
-
-
-def _run(bot) -> None:
-    try:
-        if (os.getenv("YT_PROXY") or "").strip():
-            _log("YT_PROXY уже задан в .env: WARP не нужен, пропускаю")
-            return
-        if not sys.platform.startswith("linux"):
-            _log("WARP-ког рассчитан на Linux-хостинг, на этой системе пропускаю "
-                 "(дома с обычным IP он не нужен)")
-            return
-        arch = _arch()
-        if not arch:
-            _log(f"архитектура {platform.machine()} не поддерживается, пропускаю")
-            return
-        os.makedirs(WARP_DIR, exist_ok=True)
-
-        if not _port_open(SOCKS_PORT):
-            wgcf = _fetch_tool("wgcf", arch)
-            wireproxy = _fetch_tool("wireproxy", arch)
-            profile = _ensure_profile(wgcf)
-            _start_wireproxy(wireproxy, profile)
-        else:
-            _log("прокси уже запущен, использую его")
-
+    global _PROC
+    with _LOCK:
+        proc, _PROC = _PROC, None
+    if proc and proc.poll() is None:
         try:
-            _log("проверка: " + _check_warp())
-        except Exception as e:
-            _log(f"проверка WARP не прошла ({str(e)[:120]}), но прокси поднят — пробую")
+            proc.kill()
+        except OSError:
+            pass
 
-        os.environ["YT_PROXY"] = f"socks5h://127.0.0.1:{SOCKS_PORT}"
-        try:
-            from cogs import music
-            if _port_open(HTTP_PORT):
-                _patch_ffmpeg(music)
-            else:
-                _log("HTTP-порт не открылся: звук с YouTube может не проигрываться")
-        except Exception as e:
-            _log(f"не удалось подключиться к music: {e}")
-        _log("готово: YouTube теперь идёт через WARP")
+
+atexit.register(_stop)
+
+
+def _spawn(binary: str, extra: list) -> subprocess.Popen:
+    args = [binary, "-b", f"127.0.0.1:{SOCKS_PORT}", "--cache-dir",
+            os.path.join(WARP_DIR, "cache")] + extra
+    env = dict(os.environ)
+    env.pop("HTTP_PROXY", None)
+    env.pop("HTTPS_PROXY", None)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=env, text=True, errors="replace", bufsize=1)
+
+    def pump():
+        for line in proc.stdout:
+            line = line.strip()
+            if line:
+                _log("  " + line[:200])
+
+    threading.Thread(target=pump, daemon=True).start()
+    return proc
+
+
+def _youtube_works() -> bool:
+    """Проверка через сам yt-dlp: прокси реально пускает в YouTube."""
+    try:
+        import yt_dlp
+
+        opts = {"proxy": f"socks5h://127.0.0.1:{SOCKS_PORT}", "skip_download": True,
+                "quiet": True, "no_warnings": True, "socket_timeout": 15,
+                "cachedir": False, "format": "bestaudio/best", "noplaylist": True,
+                "retries": 0}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                    download=False)
+        return bool((info or {}).get("formats"))
     except Exception as e:
-        _log(f"не получилось: {e}. Бот работает как раньше, запасной SoundCloud на месте")
+        _log(f"проверка YouTube через WARP не прошла: {type(e).__name__}: {str(e)[:90]}")
+        return False
 
 
-def setup(bot):
-    # в фоне: загрузка бинарников не должна задерживать запуск бота
-    threading.Thread(target=_run, args=(bot,), name="yt_warp", daemon=True).start()
+def _try_mode(binary: str, extra: list, tag: str, wait: int = 45) -> bool:
+    global _PROC
+    _stop()
+    _log(f"запуск WARP ({tag})…")
+    proc = _spawn(binary, extra)
+    with _LOCK:
+        _PROC = proc
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            _log(f"{tag}: процесс завершился (код {proc.returncode})")
+            return False
+        try:
+            socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(1)
+    else:
+        _log(f"{tag}: порт {SOCKS_PORT} так и не открылся")
+        return False
+    if _youtube_works():
+        return True
+    _log(f"{tag}: туннель есть, но YouTube через него не отвечает")
+    return False
+
+
+def _run() -> None:
+    time.sleep(DELAY)
+    if (os.getenv("YT_PROXY") or "").strip():
+        _log("YT_PROXY уже задан — WARP не нужен")
+        return
+    try:
+        binary = _ensure_binary()
+    except Exception as e:
+        _log(f"бинарник не скачался: {type(e).__name__}: {str(e)[:120]}. "
+             "Бот работает как раньше")
+        return
+    attempts = [
+        (["-4"], "обычный"),
+        (["-4", "--gool"], "warp-в-warp"),
+        (["-4", "--scan"], "подбор адреса"),
+    ]
+    for extra, tag in attempts:
+        if _try_mode(binary, extra, tag):
+            _start_http_bridge()
+            os.environ["YT_PROXY"] = f"http://127.0.0.1:{HTTP_PORT}"
+            _log(f"готово: YouTube идёт через WARP ({tag}), "
+                 f"YT_PROXY=http://127.0.0.1:{HTTP_PORT}")
+            _watch(binary, extra)
+            return
+    _stop()
+    _log("WARP не поднялся: бот работает как раньше, без прокси")
+
+
+def _watch(binary: str, extra: list) -> None:
+    """Следит, чтобы туннель не умер молча."""
+    restarts = 0
+    while True:
+        time.sleep(120)
+        proc = _PROC
+        if proc is not None and proc.poll() is None:
+            continue
+        if restarts >= 3:
+            _log("WARP падал 3 раза — выключаю прокси")
+            os.environ.pop("YT_PROXY", None)
+            return
+        restarts += 1
+        _log(f"WARP упал, перезапуск #{restarts}")
+        if _try_mode(binary, extra, "перезапуск", wait=30):
+            os.environ["YT_PROXY"] = f"http://127.0.0.1:{HTTP_PORT}"
+        else:
+            os.environ.pop("YT_PROXY", None)
+
+
+def setup(bot) -> None:
+    try:
+        threading.Thread(target=_run, name="yt_warp", daemon=True).start()
+    except Exception as e:
+        _log(f"не запустилось: {type(e).__name__}: {e}")
