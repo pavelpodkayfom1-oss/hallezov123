@@ -733,6 +733,9 @@ def _yt_id(target: str) -> str:
 # трек со своего адреса и отдаёт нам готовый звук (у него в ссылке local=true).
 # Список инстансов обновляем раз в час; те, что не ответили, полчаса не трогаем.
 _INV = {"list": [], "ts": 0.0, "good": [], "bad": {}}
+_INV_STATIC = ["https://yt.chocolatemoo53.com", "https://inv.nadeko.net",
+               "https://invidious.nerdvpn.de", "https://iv.melmac.space",
+               "https://invidious.jing.rocks", "https://inv.us.projectsegfau.lt"]
 # Когда YouTube ответил «ты робот», следующие 15 минут сначала идём к Invidious:
 # иначе каждый трек снова тратит полминуты на заведомо провальные попытки.
 _YT_BAN = {"until": 0.0}
@@ -767,8 +770,8 @@ def _invidious_hosts() -> list:
             _INV["list"] = fresh[:8]
         except Exception:
             pass
-    hosts += _INV["list"] or ["https://inv.nadeko.net", "https://invidious.nerdvpn.de",
-                              "https://iv.melmac.space", "https://invidious.jing.rocks"]
+    hosts += _INV["list"]
+    hosts += _INV_STATIC
     now = time.time()
     out, seen = [], set()
     for h in hosts:
@@ -776,7 +779,7 @@ def _invidious_hosts() -> list:
             continue
         seen.add(h)
         out.append(h)
-    return out[:8]
+    return out[:10]
 
 
 def _stream_reachable(url: str, timeout: int = 6) -> bool:
