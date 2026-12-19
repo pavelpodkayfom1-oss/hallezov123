@@ -3,10 +3,11 @@
 галки упоминаний), а «Скинуть в группу» публикует анонс в канале медиа с фирменным баннером.
 Ссылка принимается на Twitch (twitch.tv/ник) и TikTok (tiktok.com/@ник).
 """
+import asyncio
 import html
 import os
 import re
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import aiohttp
 import disnake
@@ -41,13 +42,20 @@ TITLE_SUFFIX_RE = re.compile(r"\s+-\s+(?:Live on Twitch|Twitch)\s*$", re.IGNOREC
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MEDIA_BANNER = "media_banner.jpg"
 BANNER_PATH = os.path.join(BASE_DIR, "assets", MEDIA_BANNER)
+# Пауза между личными: Discord режет шквал создания ЛС, лучше доставить всем с запасом.
+DM_PAUSE = 0.6
 
 
 def _can_post(member: disnake.Member) -> bool:
     if is_admin(member):
         return True
-    allowed = set(load_config().get("media_role_ids", []))
+    allowed = _media_role_ids()
     return any(role.id in allowed for role in member.roles)
+
+
+def _media_role_ids() -> set:
+    """Роли из `/media_role` — кому можно анонсировать и кто получает панель."""
+    return {int(r) for r in (load_config().get("media_role_ids") or []) if r}
 
 
 def _login_of(url: str) -> Optional[str]:
@@ -260,6 +268,7 @@ class Media(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._broadcast_tasks: set = set()
 
     def E(self, text: str) -> str:
         """Токены бренд-пака (`:hz_link:`) → живые эмодзи сервера; незнакомые тихо исчезают."""
@@ -509,6 +518,88 @@ class Media(commands.Cog):
                 "❌ Не получилось написать в личные — открой ЛС боту и повтори.", ephemeral=True)
         await self.ensure_banner()
         await inter.followup.send("📺 Панель анонса — в личных сообщениях.", ephemeral=True)
+
+    # ───── рассылка панели роли медиа ────
+
+    async def _audience(self, guild) -> List[disnake.Member]:
+        """Все, кто может анонсировать: роль из `/media_role` плюс руководство.
+
+        Кэш участников на хостинге холодный (без chunk при старте), поэтому при
+        нехватке людей догружаем состав — иначе часть роли медиа не получит панель.
+        """
+        known, want = len(guild.members), guild.member_count or 0
+        if want and known < want:
+            try:
+                await guild.fetch_members(limit=None).flatten()
+            except (disnake.HTTPException, disnake.ClientException) as error:
+                print(f"[media] состав {guild.name} не догрузился для рассылки: {error}",
+                      flush=True)
+        role_ids = _media_role_ids()
+        out = [m for m in guild.members
+               if not m.bot and (any(r.id in role_ids for r in m.roles) or is_admin(m))]
+        return sorted(out, key=lambda m: m.display_name.lower())
+
+    async def _broadcast_panels(self, inter, guild, members: List[disnake.Member]) -> None:
+        """Шлёт каждому свою панель: view у всех свой, иначе кнопки чужих людей путаются."""
+        sent, failed = [], []
+        for member in members:
+            view = MediaDraftView(self, member.id, guild.id)
+            try:
+                dm = await member.create_dm()
+                await dm.send(
+                    content="📺 Панель анонса стрима — заполни и нажми «Скинуть в группу».",
+                    embed=self.draft_embed(view.draft, guild), view=view)
+                sent.append(member)
+            except disnake.Forbidden:
+                failed.append(member)
+            except disnake.HTTPException as error:
+                print(f"[media] панель в ЛС {member}: {error}", flush=True)
+                failed.append(member)
+            await asyncio.sleep(DM_PAUSE)
+
+        parts = [f"📨 Рассылка панели: дошло {len(sent)} из {len(members)}."]
+        if not _media_role_ids():
+            parts.append("⚠️ Роль медиа не назначена (`/media_role`) — панель ушла "
+                         "только руководству.")
+        if sent:
+            parts.append("Получили: " + ", ".join(m.mention for m in sent[:30])
+                         + (" …" if len(sent) > 30 else ""))
+        if failed:
+            parts.append("❌ Не дошло (закрыты ЛС): "
+                         + ", ".join(m.mention for m in failed[:30])
+                         + (" …" if len(failed) > 30 else ""))
+        try:
+            await inter.edit_original_response(
+                content="\n".join(parts)[:2000],
+                allowed_mentions=disnake.AllowedMentions.none())
+        except disnake.HTTPException as error:
+            print(f"[media] итог рассылки не отправился: {error}", flush=True)
+
+    @commands.slash_command(
+        name="medias_send",
+        description="Разослать панель анонса в ЛС всем с ролью медиа (для руководства)")
+    async def medias_send(self, inter: disnake.ApplicationCommandInteraction):
+        if not is_admin(inter.author):
+            return await inter.response.send_message(
+                "❌ Рассылку панели запускает руководство семьи.", ephemeral=True)
+        guild = inter.guild
+        if guild is None:
+            return await inter.response.send_message(
+                "❌ Команда работает только на сервере.", ephemeral=True)
+        await inter.response.defer(ephemeral=True, with_message=True)
+        try:
+            await self.ensure_banner()
+        except Exception:
+            pass
+        members = await self._audience(guild)
+        if not members:
+            return await inter.edit_original_response(
+                content="⚠️ Получателей нет: назначь роль медиа через `/media_role`.")
+        await inter.edit_original_response(
+            content=f"📨 Рассылаю панель анонса — {len(members)} участникам…")
+        task = asyncio.create_task(self._broadcast_panels(inter, guild, members))
+        self._broadcast_tasks.add(task)
+        task.add_done_callback(self._broadcast_tasks.discard)
 
     @commands.slash_command(name="media", description="Быстро анонсировать стрим на Twitch или TikTok")
     async def media(
