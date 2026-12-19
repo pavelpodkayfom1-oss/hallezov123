@@ -88,6 +88,64 @@ def _ping_role_id() -> int:
     return int(load_config().get("media_ping_role_id", 0) or 0)
 
 
+def put_banner(embed: disnake.Embed) -> Optional[disnake.File]:
+    """Фирменный баннер под текстом: есть CDN — ссылка (ноль трафика), нет — файл.
+
+    Живёт на уровне модуля: тот же баннер ставит авто-анонс стримов
+    (`cogs/streams.py`), чтобы карточки выглядели одинаково.
+    """
+    if not os.path.exists(BANNER_PATH):
+        return None
+    url = cdn_assets.cached_url(MEDIA_BANNER, BANNER_PATH)
+    if url:
+        embed.set_image(url=url)
+        return None
+    embed.set_image(url=f"attachment://{MEDIA_BANNER}")
+    return disnake.File(BANNER_PATH, filename=MEDIA_BANNER)
+
+
+async def _fetch(session: aiohttp.ClientSession, url: str) -> Optional[bytes]:
+    if not url:
+        return None
+    try:
+        async with session.get(url) as resp:
+            return await resp.read() if resp.status == 200 else None
+    except aiohttp.ClientError:
+        return None
+
+
+async def gather_stream(url: str) -> dict:
+    """Тянет название, категорию и зрителей со страницы канала.
+
+    Вынесено из кога: авто-анонс стримов зовёт эту же функцию напрямую.
+    """
+    data = {"status": "offline", "title": "", "game": "", "viewers": None}
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}, timeout=timeout) as session:
+        page = await _fetch(session, url)
+        if page is None:
+            return data
+
+        text = page.decode("utf-8", "replace")
+        meta = {k.lower(): html.unescape(v) for k, v in META_RE.findall(text)}
+        channel_name = TITLE_SUFFIX_RE.sub("", meta.get("og:title", "")).strip()
+
+        live = LIVE_DESC_RE.match(meta.get("og:description", ""))
+        if live is None and "live on twitch" not in meta.get("og:title", "").lower():
+            return data
+
+        game = live.group("game").strip().rstrip(". ") if live else ""
+        viewers = None
+        if live:
+            if count := VIEWERS_RE.search(game):
+                viewers = int(re.sub(r"[^\d]", "", count.group("viewers") or "0"))
+                game = game[: count.start()].rstrip(". ")
+
+        return {**data, "status": "live",
+                "title": (live.group("title").strip() if live else "") or channel_name,
+                "game": game, "viewers": viewers}
+
+
 # ─────────────────────────── ФОРМА ЧЕРНОВИКА ───────────────────────────
 
 class DraftFieldModal(disnake.ui.Modal):
@@ -216,14 +274,7 @@ class Media(commands.Cog):
 
     def _put_banner(self, embed: disnake.Embed) -> Optional[disnake.File]:
         """Картинка под текстом: есть CDN — ссылка (ноль трафика), нет — файл-вложение."""
-        if not os.path.exists(BANNER_PATH):
-            return None
-        url = cdn_assets.cached_url(MEDIA_BANNER, BANNER_PATH)
-        if url:
-            embed.set_image(url=url)
-            return None
-        embed.set_image(url=f"attachment://{MEDIA_BANNER}")
-        return disnake.File(BANNER_PATH, filename=MEDIA_BANNER)
+        return put_banner(embed)
 
     async def _banner_channel(self):
         """Служебное сообщение с баннером льём туда же, куда и остальные бренд-картинки.
@@ -275,7 +326,9 @@ class Media(commands.Cog):
                     value=draft["url"] or self.E("пока нет — подойдёт Twitch или TikTok"), inline=False)
         e.add_field(name=self.E(":hz_starblue: Когда"), value=draft["when"] or self.E("—"), inline=True)
         e.add_field(name=self.E(":hz_starids: Упоминания"), value=self._ping_line(draft), inline=True)
-        e.set_footer(text=self.E(":hz_info: «Скинуть в группу» опубликует это в канале медиа"))
+        e.set_footer(text=self.E(":hz_info: «Скинуть в группу» опубликует в канале медиа · "
+                                 "за Twitch-каналом бот начнёт следить сам и оповестит, "
+                                 "когда выйдешь в эфир"))
         return e
 
     def _ping_line(self, draft: dict) -> str:
@@ -382,7 +435,9 @@ class Media(commands.Cog):
         except disnake.Forbidden:
             return await inter.followup.send(f"⛔ У бота нет прав писать в {target.mention}.", ephemeral=True)
 
-        await inter.followup.send(f"✅ Анонс опубликован: {msg.jump_url}", ephemeral=True)
+        watch_note = self._auto_watch(platform, login, live_now=data.get("status") == "live")
+        await inter.followup.send(f"✅ Анонс опубликован: {msg.jump_url}{watch_note}",
+                                  ephemeral=True)
 
     # ───── данные площадок ─────
 
@@ -400,41 +455,39 @@ class Media(commands.Cog):
         return match.group(1) if match else ""
 
     async def _bytes(self, session: aiohttp.ClientSession, url: str) -> Optional[bytes]:
-        if not url:
-            return None
-        try:
-            async with session.get(url) as resp:
-                return await resp.read() if resp.status == 200 else None
-        except aiohttp.ClientError:
-            return None
+        return await _fetch(session, url)
 
     async def _gather(self, url: str) -> dict:
         """Тянет название, категорию и зрителей со страницы канала."""
-        data = {"status": "offline", "title": "", "game": "", "viewers": None}
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}, timeout=timeout) as session:
-            page = await self._bytes(session, url)
-            if page is None:
-                return data
+        return await gather_stream(url)
 
-            text = page.decode("utf-8", "replace")
-            meta = {k.lower(): html.unescape(v) for k, v in META_RE.findall(text)}
-            channel_name = TITLE_SUFFIX_RE.sub("", meta.get("og:title", "")).strip()
+    def _auto_watch(self, platform: str, login: str, live_now: bool = False) -> str:
+        """После анонса Twitch-канала подписывает его на автооповещение.
 
-            live = LIVE_DESC_RE.match(meta.get("og:description", ""))
-            if live is None and "live on twitch" not in meta.get("og:title", "").lower():
-                return data
-
-            game = live.group("game").strip().rstrip(". ") if live else ""
-            viewers = None
-            if live:
-                if count := VIEWERS_RE.search(game):
-                    viewers = int(re.sub(r"[^\d]", "", count.group("viewers") or "0"))
-                    game = game[: count.start()].rstrip(". ")
-
-            return {**data, "status": "live",
-                    "title": (live.group("title").strip() if live else "") or channel_name,
-                    "game": game, "viewers": viewers}
+        Так стрим-панель начинает следить сама: человеку не нужно заходить
+        в `/стримы` и добавлять канал руками. Возвращает строку для ответа.
+        """
+        if platform != "twitch" or not login:
+            return ""
+        try:
+            from cogs import streams
+        except Exception as error:
+            print(f"[media] модуль стримов недоступен: {error}", flush=True)
+            return ""
+        try:
+            state = streams.add_subscription(login, login, _ping_role_id(), live_now=live_now)
+        except Exception as error:
+            print(f"[media] авто-подписка {login}: {type(error).__name__}: {error}", flush=True)
+            return ""
+        if state == "added":
+            return ("\n📡 Теперь бот сам следит за эфиром и оповестит без кнопки "
+                    "— при следующем выходе в эфир.")
+        if state == "exists":
+            return "\n📡 Этот канал уже под автооповещением."
+        if state == "full":
+            return (f"\n⚠️ Автооповещение не включено: лимит {streams.MAX_CHANNELS} каналов, "
+                    "убери лишние в `/стримы`.")
+        return "\n⚠️ Ник канала не разобрался — автооповещение не включено."
 
     # ───── команды ────
 
@@ -501,10 +554,11 @@ class Media(commands.Cog):
         except disnake.Forbidden:
             return await inter.followup.send(f"⛔ У бота нет прав писать в {target.mention}.", ephemeral=True)
 
+        watch_note = self._auto_watch(platform, login, live_now=data.get("status") == "live")
         text = f"✅ Анонс опубликован в {target.mention}."
         if platform == "twitch" and data["status"] != "live":
             text += "\nℹ️ Twitch показывает канал офлайн."
-        await inter.followup.send(text, ephemeral=True)
+        await inter.followup.send(text + watch_note, ephemeral=True)
 
     @commands.slash_command(name="media_channel", description="Канал для анонсов стримов (для руководства)")
     async def media_channel(
