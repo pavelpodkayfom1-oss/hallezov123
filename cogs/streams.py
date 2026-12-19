@@ -1,22 +1,28 @@
-"""Авто-анонс стримов: семья узнаёт, что кто-то в эфире, без ручной кнопки.
+﻿"""Авто-анонс стримов: семья узнаёт, что кто-то в эфире, без ручной кнопки.
 
-Twitch API требует ключа и не влезает на хост, поэтому проверяем живой признак эфира напрямую:
-превью-картинка `live_user_{канал}` отдаётся только пока стрим идёт, в офлайне — 404.
+Twitch API требует ключа и не влезает на хост, поэтому проверяем живой признак эфира
+напрямую: превью-картинка `live_user_{канал}` отдаётся только пока стрим идёт.
+Офлайн Twitch не отвечает 404 — он отдаёт 302 на заглушку `ttv-static/404_preview`.
+Поэтому редирект не разворачиваем: 302 на заглушку = офлайн, 200 = эфир.
 Один HEAD-запрос на канал раз в ~90 секунд, ни ключей, ни лишней памяти.
 
-Бот следит за переходом «офлайн → онлайн»: тогда карточка с последним кадром и пинг роли.
-Обратный переход пишет одну короткую строку, чтобы «ушёл» тоже было видно.
+Бот следит за переходом «офлайн → онлайн»: тогда карточка в стиле медиа-панели
+(баннер, название стрима, категория, зрители) и пинг роли. Обратный переход пишет
+одну короткую строку, чтобы «ушёл» тоже было видно.
+
+Каналы попадают сюда сами: после анонса Twitch через `/media` или `/media_send`
+бот подписывается на канал и дальше оповещает уже без кнопок.
 """
 import json
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import disnake
 from disnake.ext import commands, tasks
 
 from utils import brand
-from utils.checks import get_text, is_admin
+from utils.checks import get_text, is_admin, load_config
 from utils.embeds import card, clip, list_embed, note_embed
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -24,11 +30,27 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 PREVIEW = "https://static-cdn.jtvnw.net/previews-ttv/live_user_{login}-1280x720.jpg"
 CHECK_SECONDS = 90
 MAX_CHANNELS = 20
+# Заглушка Twitch ровно такого размера; живой кадр всегда тяжелее.
+PLACEHOLDER_BYTES = 20044
 
 
-def _status_is_live(status: int) -> Optional[bool]:
+def _status_is_live(status: int, location: str = "", length: str = "") -> Optional[bool]:
+    """Ответ превью → True (эфир), False (офлайн) или None (непонятно).
+
+    Офлайн Twitch отдаёт 302 на `static-cdn.jtvnw.net/ttv-static/404_preview-*.jpg`.
+    Если редирект всё-таки развернули, признак тот же — размер заглушки 20044 байта.
+    """
+    where = str(location or "").lower()
+    if status in (301, 302, 303, 307, 308):
+        if "404_preview" in where or "ttv-static" in where:
+            return False
+        return None
     if status == 200:
-        return True
+        try:
+            size = int(length) if length else 0
+        except (TypeError, ValueError):
+            size = 0
+        return False if size == PLACEHOLDER_BYTES else True
     if status == 404:
         return False
     return None
@@ -63,6 +85,42 @@ def _login(raw: str) -> str:
     return "".join(c for c in text if c.isalnum() or c in "_")[:40]
 
 
+def add_subscription(login: str, label: str = "", role: int = 0,
+                     live_now: bool = False) -> str:
+    """Подписывает канал на автооповещение. Возвращает итог для текста ответа.
+
+    `live_now` — стрим уже идёт (человек только что анонсировал его вручную):
+    тогда бот запоминает «уже в эфире» и не присылает второй анонс через минуту.
+    """
+    slug = _login(login)
+    if len(slug) < 2:
+        return "bad"
+    data = _load()
+    subs = data.setdefault("subs", {})
+    if slug in subs:
+        return "exists"
+    if len(subs) >= MAX_CHANNELS:
+        return "full"
+    subs[slug] = {"label": clip(label or slug, 40), "role": int(role or 0),
+                  "live": bool(live_now), "since": int(time.time()) if live_now else 0,
+                  "added": int(time.time()), "auto": True}
+    _save(data)
+    return "added"
+
+
+_NO_CHANNEL = {"at": 0.0}
+
+
+def _warn_no_channel() -> None:
+    """Про «некуда анонсировать» пишем раз в час, а не каждые 90 секунд."""
+    now = time.time()
+    if now - _NO_CHANNEL["at"] < 3600:
+        return
+    _NO_CHANNEL["at"] = now
+    print("[streams] канал анонсов не выбран: /стримы → «Куда анонсировать» "
+          "или /media_channel", flush=True)
+
+
 class StreamModal(disnake.ui.Modal):
     def __init__(self):
         super().__init__(
@@ -84,8 +142,8 @@ class StreamModal(disnake.ui.Modal):
     async def callback(self, inter: disnake.ModalInteraction):
         cog: "Streams" = inter.bot.get_cog("Streams")
         await cog.add(inter, inter.text_values["login"].strip(),
-                     inter.text_values.get("label", "").strip(),
-                     inter.text_values.get("role", "").strip())
+                      inter.text_values.get("label", "").strip(),
+                      inter.text_values.get("role", "").strip())
 
 
 class StreamPickView(disnake.ui.View):
@@ -155,6 +213,10 @@ class StreamsView(disnake.ui.View):
             embed=note_embed(f"📣 Анонсы пойдут в {select.values[0].mention}."), ephemeral=True)
 
 
+def _media_channel_id() -> int:
+    return int((load_config().get("channels") or {}).get("media_channel_id") or 0)
+
+
 async def _panel(bot, guild: Optional[disnake.Guild]) -> disnake.Embed:
     data = _load()
     subs = data.get("subs") or {}
@@ -169,11 +231,17 @@ async def _panel(bot, guild: Optional[disnake.Guild]) -> disnake.Embed:
         rows.append([clip(sub.get("label") or slug, 60),
                      f"[{slug}](https://twitch.tv/{slug}) · {mark}{since}" +
                      (f"\nпинг <@&{sub['role']}>" if sub.get("role") else "")])
-    where = f"<#{data['channel']}>" if data.get("channel") else "не выбран — выбери селектом ниже"
+    ch_id = int(data.get("channel") or 0) or _media_channel_id()
+    if ch_id:
+        where = f"<#{ch_id}>" + ("" if data.get("channel") else " (канал медиа)")
+    else:
+        where = "не выбран — выбери селектом ниже"
     embed = list_embed("📡 Стримы под наблюдением", rows, guild=guild, inline=False,
-                       empty=f"Каналов нет. Добавь до {MAX_CHANNELS} кнопкой «➕ Добавить канал».",
-                       note=f"Проверка каждые {CHECK_SECONDS} сек · анонсы в {where}")
-    if not data.get("channel"):
+                       empty=f"Каналов нет. Добавь до {MAX_CHANNELS} кнопкой «➕ Добавить канал» "
+                             "или просто анонсируй стрим через `/media` — бот подпишется сам.",
+                       note=f"Проверка каждые {CHECK_SECONDS} сек · бот оповещает сам, "
+                            f"кнопки не нужны · анонсы в {where}")
+    if not ch_id:
         embed.color = disnake.Color(0xF39C12)
     return embed
 
@@ -257,23 +325,28 @@ class Streams(commands.Cog):
         print(f"[streams] цикл проверки: {error}")
 
     async def _is_live(self, session, slug: str) -> Optional[bool]:
-        """True — превью отдаётся, False — 404, None — сеть не ответила или ответ странный.
+        """True — эфир, False — офлайн, None — сеть не ответила или ответ странный.
 
-        HEAD не качает кадр (на 256 МБ это важно); если CDN его не понимает, берём GET
-        без чтения тела.
+        HEAD не качает кадр; редирект не разворачиваем, иначе офлайн придёт как
+        200 с заглушкой вместо 302. Если CDN не понял HEAD — короткий GET без чтения.
         """
         url = PREVIEW.format(login=slug)
         try:
-            async with session.head(url) as resp:
-                if resp.status in (405, 501, 400):
-                    async with session.get(url, read=False) as fallback:
-                        return _status_is_live(fallback.status)
-                return _status_is_live(resp.status)
+            async with session.head(url, allow_redirects=False) as resp:
+                answer = _status_is_live(resp.status, resp.headers.get("Location"),
+                                         resp.headers.get("Content-Length"))
+                if answer is not None:
+                    return answer
+            async with session.get(url, allow_redirects=False) as resp:
+                answer = _status_is_live(resp.status, resp.headers.get("Location"),
+                                         resp.headers.get("Content-Length"))
+                resp.close()
+                return answer
         except Exception:
             return None
 
     async def _target(self, data: dict):
-        ch_id = int(data.get("channel") or 0)
+        ch_id = int(data.get("channel") or 0) or _media_channel_id()
         if not ch_id:
             return None
         try:
@@ -282,33 +355,78 @@ class Streams(commands.Cog):
             return None
 
     async def _announce(self, slug: str, sub: dict) -> None:
+        """Карточка как в медиа-панели: баннер, название, категория, зрители."""
         data = _load()
         channel = await self._target(data)
         if channel is None:
+            _warn_no_channel()
             return
+        media = None
+        info: dict = {}
+        try:
+            from cogs import media as media_mod
+            media = media_mod
+            info = await media_mod.gather_stream(f"https://twitch.tv/{slug}") or {}
+        except Exception as error:
+            print(f"[streams] данные стрима {slug}: {type(error).__name__}: {error}", flush=True)
+            media = None
+
         name = clip(sub.get("label") or slug, 40)
-        ping = f"{role_ping(self.bot, sub.get('role'))} " if sub.get("role") else ""
+        link = f"https://twitch.tv/{slug}"
+        when = time.strftime("%H:%M", time.localtime(sub.get("since") or time.time()))
+        title = str(info.get("title") or "").strip()
+        game = str(info.get("game") or "").strip()
+        viewers = info.get("viewers")
+
         embed = card(f"🔴 {name} — в эфире", guild=channel.guild, color_key="embed_color")
-        embed.description = (f"{ping}[**twitch.tv/{slug}**](https://twitch.tv/{slug}) начал стрим "
-                             f"{time.strftime('%H:%M', time.localtime(sub.get('since')))} — "
-                             "заходи, пока горячее.")
-        embed.set_image(url=PREVIEW.format(login=slug))
+        lines = []
+        if sub.get("role"):
+            ping = role_ping(self.bot, sub["role"])
+            if ping:
+                lines.append(ping)
+        lines.append(f"[**twitch.tv/{slug}**]({link}) начал стрим в {when}.")
+        if title and title.lower() not in (name.lower(), slug):
+            lines.append(f"«{clip(title, 200)}»")
+        embed.description = "\n".join(lines)
+
+        if game:
+            embed.add_field(name="🎮 Категория", value=clip(game, 100), inline=True)
+        if viewers:
+            embed.add_field(name="👀 Зрителей", value=f"{int(viewers):,}".replace(",", " "),
+                            inline=True)
+
+        file = None
+        if media is not None:
+            try:
+                file = media.put_banner(embed)
+            except Exception:
+                file = None
+        has_banner = bool(file) or bool(getattr(embed.image, "url", None))
+        # Живой кадр стрима: если баннер уже занял большую картинку — кладём миниатюрой.
+        preview = PREVIEW.format(login=slug)
+        if has_banner:
+            embed.set_thumbnail(url=preview)
+        else:
+            embed.set_image(url=preview)
+
         view = disnake.ui.View(timeout=None)
         view.add_item(disnake.ui.Button(label="Смотреть на Twitch", emoji="▶",
-                                        style=disnake.ButtonStyle.link,
-                                        url=f"https://twitch.tv/{slug}"))
+                                        style=disnake.ButtonStyle.link, url=link))
         try:
-            await channel.send(embed=embed, view=view)
+            await channel.send(embed=embed, view=view, file=file)
         except disnake.HTTPException:
             pass
 
     async def _went_offline(self, slug: str, sub: dict) -> None:
+        elapsed = time.time() - (sub.get("since") or time.time())
+        if elapsed > 24 * 3600:
+            return  # запись залежалась (например, с прошлой версии) — молча сбрасываем
         data = _load()
         channel = await self._target(data)
         if channel is None:
             return
         name = clip(sub.get("label") or slug, 40)
-        minutes = max(1, int((time.time() - (sub.get("since") or time.time())) / 60))
+        minutes = max(1, int(elapsed / 60))
         try:
             await channel.send(embed=note_embed(f"⚫ {name} завершил стрим · в эфире был {minutes} мин"))
         except disnake.HTTPException:
